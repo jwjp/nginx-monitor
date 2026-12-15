@@ -38,6 +38,7 @@ Keep the implementation inside this layout. Do not add a framework around it.
 nginx-monitor.js          # entry: load config, start timer, run one cycle
 src/config.js             # environment parsing and validation
 src/stub-status.js        # fetch, parse, and counter deltas
+src/net.js                # fetch error codes and URL labels
 src/decide.js             # pure alert decisions
 src/probe.js              # optional HTTP probe
 src/nginx-cmd.js          # optional nginx -t and pid-file read
@@ -62,11 +63,11 @@ Alert decisions, `stub_status` parsing, URL checks, throttle transitions, and to
 4. A cycle fetches every status URL, updates deltas, optionally probes, optionally runs `nginx -t`, optionally reads the pid file, decides alerts, sends Slack, and appends one history snapshot. If a cycle is still running when the next one is due, count a skip and return without fetching. The skip is reported by the next cycle that runs.
 5. A finished cycle is success even when NGINX is down. Exit 1 only for invalid configuration, an uncaught exception, or a `RUN_ONCE` cycle that throws. `RUN_ONCE` still exits 0 when the cycle completes and alerts were sent.
 6. On `SIGINT` or `SIGTERM`, stop the cron timer, wait up to 30 seconds for any in-flight cycle to complete, close the status server, and exit 0. A cycle still running after that wait does not block exit. Register the handlers before the first sample. A signal during that sample waits for it, and the cron timer is never started.
-7. Log the schedule, time zone, status URLs, and which optional checks are enabled. Never log the webhook, the status token, or a URL userinfo field.
+7. Log the schedule, time zone, status URLs, and which optional checks are enabled. Log the monitor name, the thresholds in effect, and one warning for each replaced configuration value. Never log the webhook, the status token, or a URL userinfo field.
 
 ## stub_status
 
-Fetch with `GET`, `redirect: "manual"`, a timeout of `STATUS_TIMEOUT_MS`, and a body cap of 64 KiB. Treat a redirect, a non-200 response, a timeout, a network error, or an oversized body as `down`.
+Fetch with `GET`, `redirect: "manual"`, a timeout of `STATUS_TIMEOUT_MS`, and a body cap of 64 KiB. Treat a redirect, a non-200 response, a timeout, a network error, or an oversized body as `down`. The `down` reason names the cause: the status, the timeout, the network error code such as `ECONNREFUSED`, or the size cap. It never includes the error message, which can repeat a URL.
 
 The official body is:
 
@@ -101,7 +102,7 @@ Track each status URL independently. `STATUS_URL` is required. `STATUS_URLS` add
 
 ## Probe, config test, and pid
 
-`PROBE_URL` empty means the probe is off. When set, `GET` it with `redirect: "manual"`, the probe timeout, and no stored response body. A redirect or a transport error is a probe failure. Compare the status with `PROBE_ACCEPTED_STATUSES`: a single code, a comma-separated list, or an inclusive range such as `200-399`. The Slack text includes the status code and the URL with userinfo removed. It does not include the body.
+`PROBE_URL` empty means the probe is off. When set, `GET` it with `redirect: "manual"`, the probe timeout, and no stored response body. A redirect or a transport error is a probe failure. Compare the status with `PROBE_ACCEPTED_STATUSES`: a single code, a comma-separated list, or an inclusive range such as `200-399`. The Slack text includes the status code or the network error code, and the URL without userinfo, query, or fragment, because a query can carry a key. The same label is used in logs and the history file. It does not include the body.
 
 `NGINX_TEST_ENABLED` defaults to false. When true, run `execFile(NGINX_BIN, ["-t"])` with an argument array and a timeout. Never use a shell string. Success is exit code 0. `nginx -t` writes "syntax is ok" to stderr on success. Ignore stderr on success. On failure, a Slack message may include stderr trimmed to 300 characters. The history file stores only `ok: false`.
 
@@ -123,7 +124,7 @@ Invalid configuration exits 1 before the first fetch.
 
 Accept only an `https` URL whose host is `hooks.slack.com` and whose path starts with `/services/`.
 
-Send one message per alert event. Use a short header prefixed with `[nginx]`, the target label, the UTC timestamp, and the reason. Do not include the webhook URL. Escape `&`, `<`, and `>` in the target and the reason, because Slack reads them as links and mentions and `nginx -t` stderr can echo config text.
+Send one message per alert event. Use a short header prefixed with `[nginx]`, `MONITOR_NAME`, the target label, the UTC timestamp, and the reason. Do not include the webhook URL. `MONITOR_NAME` defaults to the host name, because every host watches the same loopback URL. Escape `&`, `<`, and `>` in the name, the target, and the reason, because Slack reads them as links and mentions and `nginx -t` stderr can echo config text.
 
 Throttle key is `${target}::${kind}`. While a condition remains true, skip a send when the same key was sent inside `THROTTLE_DURATION_MS`. A recovery for that target and kind deletes the key, so a later incident sends immediately. Recovery messages are not throttled away. `restart` is an event, not a condition that stays true, so every restart sends and is never throttled. A crash loop still sends at most one restart per target per cycle.
 
@@ -131,7 +132,7 @@ Throttle key is `${target}::${kind}`. While a condition remains true, skip a sen
 
 Kinds are `down`, `bad_status_page`, `dropped`, `active`, `waiting`, `reading`, `writing`, `stall`, `probe`, `config_test`, `restart`, and `lag`. Use a stable target label derived from the URL, not from response data. `lag` uses the fixed target `nginx-monitor`.
 
-Slack failure is logged and does not crash the cycle. The history snapshot still records the sample.
+Slack failure is logged with its HTTP status or network error code, never the webhook, and does not crash the cycle. The history snapshot still records the sample.
 
 A failed incident post is queued in memory and retried on the next cycle, oldest first, because an event such as `restart` or `dropped` is not built again. A newer incident for the same target and kind replaces the queued copy, except `restart`: every queued restart is kept and sent, with at most 10 per target, dropping the oldest. The whole queue is sent before the cycle's new events, oldest first, so a queued incident always precedes the recovery that closes it. While the incident is still undelivered its recovery waits. A late delivery skips the throttle and does not set the throttle key, because its condition may already be closed. A recovery or a release deletes the throttle key even when the recovery post fails, so the next incident is not throttled behind an undelivered recovery. A failed recovery post is not queued; the condition stays open so the next good cycle sends the recovery again. After the first failed post in a cycle, the remaining posts of that cycle are not attempted; they are queued or reopened the same way, so a dead webhook costs one `SLACK_TIMEOUT_MS` per cycle and does not push the cycle past the schedule. A retried message keeps the time the event happened and adds a `delivered late at <UTC time>` line. The queue is not persisted and is lost when the process exits.
 
@@ -146,7 +147,7 @@ Match the pm2-monitor authorization behavior. Reimplement it here. Do not import
 - A configured token is compared as `Authorization: Bearer <token>` only. Hash both the header value and the expected value with SHA-256, then compare the digests with `timingSafeEqual`. Do not accept the token in a query string, a cookie, or a custom header.
 - Other methods and paths answer 404.
 - Responses set `Cache-Control: no-store`.
-- Write history to a temporary file in the same directory, then rename it over `STATUS_LOG_FILE`. Keep at most `MAX_HISTORY` snapshots, newest first.
+- Write history to a temporary file in the same directory, then rename it over `STATUS_LOG_FILE`. Remove the temporary file when the write or the rename fails. Store the JSON without indentation, because the whole file is rewritten every cycle. Keep at most `MAX_HISTORY` snapshots, newest first.
 - A history snapshot contains the timestamp, per-URL counts, the elapsed seconds since the previous good sample (`null` on the first baseline), deltas, probe outcome booleans and status codes, config-test and pid-check booleans, the master pid when known, the skipped-cycle count since the previous completed cycle, the number of Slack messages still queued, and the open conditions as `{ target, kind }` pairs. It does not contain the webhook, the token, response bodies, stderr, alert reasons, request URIs, or client addresses.
 
 ## Configuration parsing
@@ -157,6 +158,7 @@ Read `.env` through `dotenv` without overriding variables that are already set.
 - Lists split on commas, then trim, then drop empty items.
 - Booleans accept `1`, `true`, `yes`, and `on`, case-insensitive. Anything else set in the environment is false. An unset variable uses the default.
 - Numbers must be finite and greater than or equal to 0. Decimals are accepted. Anything else uses the default, except a required URL. `PORT` must also be an integer no greater than 65535, or it uses the default. `STATUS_TIMEOUT_MS`, `PROBE_TIMEOUT_MS`, and `SLACK_TIMEOUT_MS` must also be greater than 0 and at most 2147483647, the `setTimeout` limit, or they use the default.
+- A set value that is replaced by a default, and a boolean that is neither a true word nor `0`, `false`, `no`, or `off`, adds one startup warning with the variable name and the value used. The warning does not repeat the rejected value.
 - `CRON_SCHEDULE` has exactly five fields. node-cron also accepts a seconds field, which would poll NGINX more than once a minute, so a six-field expression fails validation. Validate the expression with `cron.validate` before starting.
 
 Defaults are the values in [.env.example](.env.example) and the table in the README. Do not invent a second set.
@@ -183,6 +185,7 @@ Cover at least:
 - A skipped cycle is counted, the next completed cycle alerts `lag` when the count reaches the minimum, and a later cycle with no skips recovers.
 - A snapshot records open conditions, the undelivered count, and skipped cycles, without the webhook or alert text.
 - Stall detection stays quiet before the first busy sample and when the feature is disabled, treats the monitor's own requests as quiet, and restarts the consecutive count after a `down` sample.
+- A `down` reason names its cause, a probe label has no query, a Slack failure is described without the webhook, a replaced configuration value warns by name, and a failed history write leaves no temporary file.
 
 Do not add a test that calls `hooks.slack.com`.
 

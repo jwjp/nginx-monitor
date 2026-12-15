@@ -28,7 +28,7 @@ pm2-monitor의 기본 스케줄은 `America/New_York`의 평일 업무 시간입
 
 스케줄마다 런타임은 다음을 합니다.
 
-- `stub_status`를 가져옵니다. 가져오기 실패, 리다이렉트, 200이 아닌 응답, 시간 초과, 너무 큰 본문은 다운 알림입니다. 200이지만 `stub_status`가 아닌 본문은 잘못된 페이지 알림입니다. 다음 정상 샘플은 그 조건의 복구 알림입니다.
+- `stub_status`를 가져옵니다. 가져오기 실패, 리다이렉트, 200이 아닌 응답, 시간 초과, 너무 큰 본문은 다운 알림입니다. 알림에는 `HTTP 403`, `ECONNREFUSED`, 시간 초과 같은 원인이 들어갑니다. 200이지만 `stub_status`가 아닌 본문은 잘못된 페이지 알림입니다. 다음 정상 샘플은 그 조건의 복구 알림입니다.
 - 이전 정상 샘플과 카운터를 비교합니다. 카운터가 뒤로 가면 NGINX가 재시작된 것입니다. 그 샘플을 새 기준점으로 삼고 재시작을 알립니다.
 - 한 구간에서 수락한 연결이 처리한 연결보다 `DROPPED_CONNECTIONS_MIN` 이상 많으면 알립니다.
 - 활성, 대기, reading, writing 연결이 운영자가 정한 한계를 넘으면 알립니다. 네 가지 모두 기본값은 꺼짐입니다. 쓸모 있는 숫자는 `worker_processes`와 `worker_connections`에 달려 있습니다.
@@ -96,6 +96,10 @@ Reading: 0 Writing: 1 Waiting: 2
 SLACK_WEBHOOK_URL=https://hooks.slack.com/services/YOUR/WEBHOOK/URL
 ```
 
+모든 메시지는 `[nginx]`와 `MONITOR_NAME`으로 시작하므로 여러 호스트가 한 채널을 써도 구분됩니다. 기본값은 호스트 이름입니다.
+
+`ACTIVE_CONNECTIONS_THRESHOLD=2,800`처럼 쓸 수 없는 값은 기본값으로 대체됩니다. 시작 로그가 그 변수 이름을 경고하고 적용된 임계값을 보여줍니다.
+
 연결 한계는 NGINX 설정에서 나옵니다. 워커 4개와 `worker_connections 1024`이면 용량은 4096입니다. 활성 연결 경고의 시작점으로 용량의 약 70퍼센트를 쓸 수 있습니다.
 
 ```env
@@ -119,6 +123,7 @@ CRON_TIMEZONE=America/New_York
 | 변수 | 기본값 | 설명 |
 | --- | --- | --- |
 | `SLACK_WEBHOOK_URL` | 필수 | Slack Incoming Webhook URL. |
+| `MONITOR_NAME` | 호스트 이름 | 모든 Slack 메시지에 표시할 이름. |
 | `STATUS_URL` | `http://127.0.0.1/nginx_status` | `stub_status` URL. |
 | `STATUS_URLS` | 비어 있음 | 추가 `stub_status` URL. 쉼표로 구분합니다. |
 | `ALLOW_REMOTE_STATUS` | `false` | 루프백이 아닌 상태 URL을 허용합니다. |
@@ -199,6 +204,7 @@ npm start
 - Slack 웹훅은 git, 로그, Slack 메시지 본문에 넣지 않습니다.
 - `stub_status`는 localhost에만 엽니다. 허용 플래그가 없으면 모니터는 루프백이 아닌 상태 URL과 프로브 URL을 거절합니다.
 - 상태 페이지 요청과 프로브는 리다이렉트를 따라가지 않습니다.
+- Slack, 로그, 이력 파일에는 프로브 URL을 쿼리 없이 표시합니다. 상태 URL은 그대로 표시되므로 비밀 값을 넣지 않습니다.
 - 이력 파일에는 개수, 차이, 프로브 상태 코드, 검사 불리언, 알고 있는 마스터 pid, 건너뛴 사이클 수, 큐에 남은 Slack 수, 대상과 종류로 된 열린 조건을 저장합니다. 요청 URI, 클라이언트 주소, 명령 출력, 알림 문구, 웹훅은 저장하지 않습니다.
 - 모니터는 NGINX를 리로드하거나 재시작하지 않습니다.
 - 프로세스는 상태 페이지를 읽을 수 있는 권한 없는 사용자로 실행합니다.

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   MAX_QUEUED_RESTARTS,
+  describeSlackError,
   formatAlert,
   gateAlert,
   orderDeliveries,
@@ -158,4 +159,21 @@ test('formatAlert escapes Slack control characters in the target and reason', ()
   assert.equal(text.includes('<'), false);
   assert.equal(text.includes('>'), false);
   assert.match(text, /"&lt;!channel&gt;" &amp; &lt;http:\/\/x\|y&gt;/);
+});
+
+test('the header names the monitored host', () => {
+  const event = { target: 'nginx', kind: 'config_test', at: 0, reason: 'x', recovery: false };
+  assert.match(formatAlert(event, 0, 'web-1'), /^\[nginx\] web-1 nginx config_test\n/);
+  assert.match(formatAlert(event, 0, '<b>'), /^\[nginx\] &lt;b&gt; nginx/);
+});
+
+test('a Slack failure is described by its status or code and not by the webhook', async () => {
+  const rejected = await sendSlack(WEBHOOK, 'x', {
+    timeoutMs: 1000,
+    fetchImpl: async () => new Response('no_service', { status: 404 }),
+  }).catch((error) => error);
+  assert.equal(describeSlackError(rejected, 1000), 'HTTP 404');
+  const network = Object.assign(new TypeError(`failed ${WEBHOOK}`), { cause: { code: 'ENOTFOUND' } });
+  assert.equal(describeSlackError(network, 1000), 'ENOTFOUND');
+  assert.equal(describeSlackError(new Error(WEBHOOK), 1000), 'network error');
 });

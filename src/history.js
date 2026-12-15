@@ -53,8 +53,9 @@ export async function writeHistory(file, snapshot, maxHistory, fs = {
     path.dirname(file),
     `${path.basename(file)}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`,
   );
-  await fs.writeFile(tmp, `${JSON.stringify(next, null, 2)}\n`);
   try {
+    // The whole file is rewritten every cycle, so it is stored without indentation.
+    await fs.writeFile(tmp, `${JSON.stringify(next)}\n`);
     await replaceFile(tmp, file, fs);
   } catch (error) {
     await fs.unlink(tmp).catch(() => {});

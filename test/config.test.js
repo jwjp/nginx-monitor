@@ -1,3 +1,4 @@
+import { hostname } from 'node:os';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ConfigError, loadConfig, ownRequestCounts, validateFetchUrl } from '../src/config.js';
@@ -137,4 +138,26 @@ test('a zero or overflowing timeout uses the default', () => {
   assert.equal(config.statusTimeoutMs, 5000);
   assert.equal(config.probeTimeoutMs, 5000);
   assert.equal(config.slackTimeoutMs, 2500);
+});
+
+test('warns by name about a replaced value and never repeats the value', () => {
+  const config = loadConfig(env({
+    ACTIVE_CONNECTIONS_THRESHOLD: '2,800',
+    RECOVER_AFTER_SAMPLES: '0',
+    NGINX_TEST_ENABLED: 'ture',
+    WEB_ENABLED: 'off',
+    WAITING_CONNECTIONS_THRESHOLD: '',
+  }));
+  assert.equal(config.activeConnectionsThreshold, 0);
+  assert.deepEqual(config.warnings.sort(), [
+    'ACTIVE_CONNECTIONS_THRESHOLD is not a valid value; using 0',
+    'NGINX_TEST_ENABLED is not a valid value; using false',
+    'RECOVER_AFTER_SAMPLES is not a valid value; using 3',
+  ]);
+  assert.deepEqual(loadConfig(env()).warnings, []);
+});
+
+test('MONITOR_NAME defaults to the host name', () => {
+  assert.equal(loadConfig(env()).monitorName, hostname());
+  assert.equal(loadConfig(env({ MONITOR_NAME: ' web-1 ' })).monitorName, 'web-1');
 });

@@ -1,5 +1,5 @@
 import { diffSamples, elapsedSeconds } from './stub-status.js';
-import { stripUserinfo } from './probe.js';
+import { displayUrl } from './net.js';
 
 export function initialUrlState() {
   return {
@@ -188,7 +188,8 @@ export function decideUrl(state, observation, config, at) {
 
   if (observation.type === 'down') {
     release(next, events, 'bad_status_page', target, url);
-    setFailure(next, events, 'down', target, url, 'stub_status unreachable');
+    const cause = observation.reason ? `: ${observation.reason}` : '';
+    setFailure(next, events, 'down', target, url, `stub_status unreachable${cause}`);
     return { state: next, events, record: { url, state: 'down', restart: false } };
   }
 
@@ -314,8 +315,8 @@ export function decideLag(open, skipped, min) {
 }
 
 export function decideProbe(open, result, url, { hold = 1, clearStreak = 0 } = {}) {
-  const target = stripUserinfo(url);
-  const statusText = result.status == null ? 'error' : String(result.status);
+  const target = displayUrl(url);
+  const statusText = result.status == null ? (result.error ?? 'error') : String(result.status);
   const reason = `${statusText} ${target}`;
   if (result.ok) {
     if (!open) return { open: false, clearStreak, events: [] };

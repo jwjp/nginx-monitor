@@ -16,8 +16,10 @@ import {
 } from './src/decide.js';
 import { readHistoryFile, writeHistory } from './src/history.js';
 import { readPidFile, runNginxTest } from './src/nginx-cmd.js';
-import { fetchProbe, stripUserinfo } from './src/probe.js';
+import { displayUrl } from './src/net.js';
+import { fetchProbe } from './src/probe.js';
 import {
+  describeSlackError,
   formatAlert,
   gateAlert,
   orderDeliveries,
@@ -67,7 +69,7 @@ export function openConditions(ctx) {
     }
   }
   if (ctx.probeOpen && ctx.config.probeUrl) {
-    open.push({ target: stripUserinfo(ctx.config.probeUrl), kind: 'probe' });
+    open.push({ target: displayUrl(ctx.config.probeUrl), kind: 'probe' });
   }
   if (ctx.configTestOpen) open.push({ target: 'nginx', kind: 'config_test' });
   if (ctx.pidState?.open) open.push({ target: 'nginx-pid', kind: 'config_test' });
@@ -194,15 +196,16 @@ async function runCycleBody(ctx) {
     try {
       await sendSlack(
         config.slackWebhookUrl,
-        formatAlert(event, at),
+        formatAlert(event, at, config.monitorName),
         { timeoutMs: config.slackTimeoutMs, fetchImpl: ctx.fetchImpl },
       );
       ctx.sent = gated.sent;
       delete ctx.undelivered[queueKey(event)];
       sentCount += 1;
       console.log(`alert ${event.recovery ? 'recovered' : event.kind} ${event.target}`);
-    } catch {
-      console.error(`slack send failed for ${event.kind} ${event.target}`);
+    } catch (error) {
+      const cause = describeSlackError(error, config.slackTimeoutMs);
+      console.error(`slack send failed for ${event.kind} ${event.target}: ${cause}`);
       slackUnavailable = true;
       deferEvent(event, key);
     }
@@ -225,12 +228,23 @@ async function runCycleBody(ctx) {
 }
 
 function logStartup(config) {
+  for (const warning of config.warnings) console.warn(`config: ${warning}`);
+  console.log(`monitor name ${config.monitorName}`);
   console.log(`schedule ${config.cronSchedule} timezone ${config.cronTimezone}`);
   console.log(`status urls ${config.statusUrls.join(', ')}`);
   const probe = config.probeUrl ? 'on' : 'off';
   const nginxTest = config.nginxTestEnabled ? 'on' : 'off';
   const pid = config.nginxPidFile ? 'on' : 'off';
   const web = config.webEnabled && !config.runOnce ? 'on' : 'off';
+  const limit = (value) => (value > 0 ? value : 'off');
+  console.log([
+    `thresholds active ${limit(config.activeConnectionsThreshold)}`,
+    `waiting ${limit(config.waitingConnectionsThreshold)}`,
+    `reading ${limit(config.readingConnectionsThreshold)}`,
+    `writing ${limit(config.writingConnectionsThreshold)}`,
+    `dropped ${limit(config.droppedConnectionsMin)}`,
+    `stall ${config.requestStallEnabled ? limit(config.requestStallWindows) : 'off'}`,
+  ].join(' '));
   console.log(`probe ${probe} nginx-t ${nginxTest} pid ${pid} web ${web}`);
 }
 
