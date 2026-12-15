@@ -111,6 +111,21 @@ function classify(text) {
   return { type: 'ok', sample: parsed.sample };
 }
 
+// Parallel fetches to one origin reach NGINX in any order, so the number of own
+// requests between two samples would vary. Stall detection needs it constant.
+export async function fetchAllStatus(urls, options, { ordered = false } = {}) {
+  const groups = new Map();
+  for (const url of urls) {
+    const key = ordered ? new URL(url).origin : url;
+    groups.set(key, [...(groups.get(key) ?? []), url]);
+  }
+  const results = new Map();
+  await Promise.all([...groups.values()].map(async (group) => {
+    for (const url of group) results.set(url, { url, ...await fetchStubStatus(url, options) });
+  }));
+  return urls.map((url) => results.get(url));
+}
+
 export async function fetchStubStatus(url, { timeoutMs, fetchImpl = globalThis.fetch }) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);

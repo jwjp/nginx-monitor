@@ -41,6 +41,10 @@ A condition that remains true is throttled. A recovery clears that throttle, so 
 
 A status condition or the probe recovers only after `RECOVER_AFTER_SAMPLES` good samples in a row, 3 by default. A value that flaps around a threshold therefore posts one alert, repeats only on the throttle, and posts one recovery once it has settled. Set it to `1` to recover on the first good sample. `nginx -t`, the pid-file alert, and `lag` always recover on the first good sample.
 
+A single failed sample alerts by default. Set `ALERT_AFTER_SAMPLES=2` to ignore a one-minute blip: a fetch failure, a connection threshold, or the probe then alerts only on the second bad sample in a row. Dropped connections and restarts always alert at once. A recovery message says how long the condition was open.
+
+After a restart, the monitor picks up from its history file when the last snapshot is at most one hour old. It still reports a recovery or an NGINX restart that happened in between. A condition that is still true posts once more.
+
 If Slack rejects or times out an incident post, the alert is kept in memory and retried on the next cycle, with its original time and a `delivered late at` line. If the condition is still true on that cycle, the new alert replaces the queued one and carries the new time. Restarts are never merged, and up to 10 per target wait for delivery. After one failed post, the rest of that cycle's posts wait too, so an unreachable Slack does not slow the sampling. A failed recovery post is not queued: the next good cycle sends a fresh recovery, and if the condition returns first, the new incident alerts without waiting for the throttle. The queue does not survive a process restart.
 
 A completed cycle exits successfully even when NGINX is down. The down state is a Slack alert. The process stays up so systemd does not restart-loop on the condition it is reporting. `RUN_ONCE=true` is the one-shot form for a smoke test. On `SIGINT` or `SIGTERM`, the process stops the cron schedule, waits up to 30 seconds for any in-flight cycle to finish, closes the status server, and exits cleanly.
@@ -146,6 +150,7 @@ CRON_TIMEZONE=America/New_York
 | `NGINX_BIN` | `nginx` | NGINX executable used for `nginx -t`. |
 | `NGINX_PID_FILE` | empty | Master pid file, often `/run/nginx.pid`. |
 | `THROTTLE_DURATION_MS` | `900000` | Minimum interval for a repeated alert of the same condition. |
+| `ALERT_AFTER_SAMPLES` | `1` | Consecutive bad samples before a fetch failure, a connection threshold, or the probe alerts. A whole number of at least 1. |
 | `RECOVER_AFTER_SAMPLES` | `3` | Consecutive good samples before a status or probe condition recovers. A whole number of at least 1. |
 | `SLACK_TIMEOUT_MS` | `10000` | Slack request timeout. Same limits as the status timeout. |
 | `RUN_ONCE` | `false` | Run one cycle and exit. |
@@ -165,7 +170,7 @@ GET /healthz
 GET /status
 ```
 
-`/healthz` answers `{ "ok": true }` and nothing about NGINX. `/status` returns the history file. An optional query parameter `limit` (e.g. `GET /status?limit=10`) returns only the newest N snapshots.
+`/healthz` answers `{ "ok": true }` and nothing about NGINX. It answers 503 when a cycle has been running for more than five minutes or the last cycle failed, for example because the history file cannot be written. Point an external check at it to learn that the monitor itself is broken. `/status` returns the history file. An optional query parameter `limit` (e.g. `GET /status?limit=10`) returns only the newest N snapshots.
 
 The default bind is `127.0.0.1:3032`, one port away from pm2-monitor. On that loopback bind, an empty `STATUS_TOKEN` allows local callers. If `HOST` is anything else, `/status` stays closed until `STATUS_TOKEN` is set.
 

@@ -4,17 +4,20 @@ import dotenv from 'dotenv';
 import cron from 'node-cron';
 import { isLoopbackHost, loadConfig } from './src/config.js';
 import {
+  alertAfter,
   decideConfigTest,
   decideLag,
   decidePid,
   decideProbe,
   decideUrl,
+  formatDuration,
   mergeRestarts,
   recoverAfter,
   initialPidState,
   initialUrlState,
 } from './src/decide.js';
 import { readHistoryFile, writeHistory } from './src/history.js';
+import { restoreState } from './src/restore.js';
 import { readPidFile, runNginxTest } from './src/nginx-cmd.js';
 import { displayUrl } from './src/net.js';
 import { fetchProbe } from './src/probe.js';
@@ -28,7 +31,7 @@ import {
   sendSlack,
 } from './src/slack.js';
 import { createStatusServer } from './src/status-server.js';
-import { fetchStubStatus } from './src/stub-status.js';
+import { fetchAllStatus } from './src/stub-status.js';
 
 export function createContext(config, overrides = {}) {
   return {
@@ -36,11 +39,15 @@ export function createContext(config, overrides = {}) {
     urlStates: new Map(config.statusUrls.map((url) => [url, initialUrlState()])),
     probeOpen: false,
     probeClearStreak: 0,
+    probeFailStreak: 0,
     configTestOpen: false,
     pidState: initialPidState(),
     sent: {},
     undelivered: {},
+    openedAt: {},
     running: false,
+    cycleStartedAt: null,
+    lastCycleFailed: false,
     skippedCycles: 0,
     lagOpen: false,
     now: () => Date.now(),
@@ -63,6 +70,10 @@ function reopen(ctx, event) {
 
 export function openConditions(ctx) {
   const open = [];
+  const since = (item) => {
+    const openedAt = ctx.openedAt?.[`${item.target}::${item.kind}`];
+    return { ...item, since: openedAt === undefined ? null : new Date(openedAt).toISOString() };
+  };
   for (const [url, state] of ctx.urlStates) {
     for (const [kind, isOpen] of Object.entries(state.open ?? {})) {
       if (isOpen) open.push({ target: url, kind });
@@ -74,7 +85,7 @@ export function openConditions(ctx) {
   if (ctx.configTestOpen) open.push({ target: 'nginx', kind: 'config_test' });
   if (ctx.pidState?.open) open.push({ target: 'nginx-pid', kind: 'config_test' });
   if (ctx.lagOpen) open.push({ target: 'nginx-monitor', kind: 'lag' });
-  return open;
+  return open.map(since);
 }
 
 export async function runCycle(ctx) {
@@ -84,10 +95,42 @@ export async function runCycle(ctx) {
     return;
   }
   ctx.running = true;
+  ctx.cycleStartedAt = ctx.now();
   try {
     await runCycleBody(ctx);
+    ctx.lastCycleFailed = false;
+  } catch (error) {
+    ctx.lastCycleFailed = true;
+    throw error;
   } finally {
     ctx.running = false;
+  }
+}
+
+// Far longer than every timeout of one cycle added up with the default values.
+export const STUCK_CYCLE_MS = 5 * 60_000;
+
+// A cycle that never finishes cannot report itself, because `lag` is sent by
+// the next cycle that completes.
+export function isHealthy(ctx) {
+  if (ctx.running && ctx.now() - ctx.cycleStartedAt > STUCK_CYCLE_MS) return false;
+  return !ctx.lastCycleFailed;
+}
+
+// Records when each condition opened, so its recovery can say how long it
+// lasted. The entry stays until the recovery is delivered.
+function trackOpenedAt(ctx, events) {
+  ctx.openedAt ??= {};
+  for (const event of events) {
+    const key = `${event.target}::${event.kind}`;
+    if (event.release) {
+      delete ctx.openedAt[key];
+    } else if (event.recovery) {
+      const openedAt = ctx.openedAt[key];
+      if (openedAt !== undefined) event.reason += ` (open for ${formatDuration(event.at - openedAt)})`;
+    } else if (event.kind !== 'restart') {
+      ctx.openedAt[key] ??= event.at;
+    }
   }
 }
 
@@ -100,13 +143,10 @@ async function runCycleBody(ctx) {
   ctx.lagOpen = lag.open;
   const events = [...lag.events];
   const statuses = [];
-  const observations = await Promise.all(config.statusUrls.map(async (url) => {
-    const result = await fetchStubStatus(url, {
-      timeoutMs: config.statusTimeoutMs,
-      fetchImpl: ctx.fetchImpl,
-    });
-    return { url, ...result };
-  }));
+  const observations = await fetchAllStatus(config.statusUrls, {
+    timeoutMs: config.statusTimeoutMs,
+    fetchImpl: ctx.fetchImpl,
+  }, { ordered: config.requestStallEnabled });
 
   for (const observation of observations) {
     const decided = decideUrl(ctx.urlStates.get(observation.url), observation, config, at);
@@ -125,9 +165,12 @@ async function runCycleBody(ctx) {
     const decided = decideProbe(ctx.probeOpen, result, config.probeUrl, {
       hold: recoverAfter(config),
       clearStreak: ctx.probeClearStreak ?? 0,
+      confirm: alertAfter(config),
+      failStreak: ctx.probeFailStreak ?? 0,
     });
     ctx.probeOpen = decided.open;
     ctx.probeClearStreak = decided.clearStreak;
+    ctx.probeFailStreak = decided.failStreak;
     probe = { ok: result.ok, status: result.status };
     events.push(...decided.events);
   }
@@ -154,6 +197,7 @@ async function runCycleBody(ctx) {
 
   const merged = mergeRestarts(events);
   for (const event of merged) event.at ??= at;
+  trackOpenedAt(ctx, merged);
   ctx.undelivered ??= {};
   const ordered = orderDeliveries(merged, ctx.undelivered);
   const holdRecovery = new Set();
@@ -200,6 +244,7 @@ async function runCycleBody(ctx) {
         { timeoutMs: config.slackTimeoutMs, fetchImpl: ctx.fetchImpl },
       );
       ctx.sent = gated.sent;
+      if (event.recovery) delete ctx.openedAt[key];
       delete ctx.undelivered[queueKey(event)];
       sentCount += 1;
       console.log(`alert ${event.recovery ? 'recovered' : event.kind} ${event.target}`);
@@ -248,11 +293,12 @@ function logStartup(config) {
   console.log(`probe ${probe} nginx-t ${nginxTest} pid ${pid} web ${web}`);
 }
 
-async function listenStatusServer(config) {
+async function listenStatusServer(config, ctx) {
   const server = createStatusServer({
     host: config.host,
     token: config.statusToken,
     readHistory: () => readHistoryFile(config.statusLogFile),
+    isHealthy: () => isHealthy(ctx),
   });
   await new Promise((resolve, reject) => {
     const onError = (error) => reject(error);
@@ -327,6 +373,18 @@ export function registerSignalHandlers(state, {
   };
 }
 
+async function restoreContext(ctx) {
+  try {
+    const history = await readHistoryFile(ctx.config.statusLogFile);
+    const restored = restoreState(history, ctx.config, ctx.now());
+    if (!restored) return;
+    Object.assign(ctx, restored);
+    console.log(`restored state with ${openConditions(ctx).length} open condition(s)`);
+  } catch {
+    console.error('status history is unreadable; starting without earlier state');
+  }
+}
+
 export async function start(env = process.env, signalOptions = {}) {
   let config;
   try {
@@ -337,12 +395,14 @@ export async function start(env = process.env, signalOptions = {}) {
   }
 
   logStartup(config);
+  const ctx = createContext(config);
+  // RUN_ONCE is a smoke test, so it reports what it sees without earlier state.
+  if (!config.runOnce) await restoreContext(ctx);
   let server = null;
   if (!config.runOnce && config.webEnabled) {
-    server = await listenStatusServer(config);
+    server = await listenStatusServer(config, ctx);
   }
 
-  const ctx = createContext(config);
   const state = { server, task: null, ctx };
   const unregister = registerSignalHandlers(state, signalOptions);
   try {

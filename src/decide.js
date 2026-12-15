@@ -17,6 +17,7 @@ export function initialUrlState() {
       writing: false,
       stall: false,
     },
+    failStreak: {},
     clearStreak: {},
   };
 }
@@ -28,6 +29,11 @@ export function recoverAfter(config) {
   return Number.isInteger(value) && value >= 1 ? value : 1;
 }
 
+export function alertAfter(config) {
+  const value = config?.alertAfterSamples;
+  return Number.isInteger(value) && value >= 1 ? value : 1;
+}
+
 function cloneState(state) {
   return {
     lastGood: state.lastGood ? { ...state.lastGood } : null,
@@ -35,6 +41,7 @@ function cloneState(state) {
     quietSamples: state.quietSamples,
     missedCycles: state.missedCycles,
     open: { ...state.open },
+    failStreak: { ...(state.failStreak ?? {}) },
     clearStreak: { ...(state.clearStreak ?? {}) },
   };
 }
@@ -68,6 +75,12 @@ function setFailure(next, events, kind, target, url, reason, extra = {}) {
   next.clearStreak[kind] = 0;
 }
 
+// An open condition is already confirmed, so only a new one waits.
+function confirmed(next, streak, config, isOpen) {
+  next.failStreak[streak] = (next.failStreak[streak] ?? 0) + 1;
+  return isOpen || next.failStreak[streak] >= alertAfter(config);
+}
+
 // The streak is not reset on recovery. If the recovery post fails and the
 // condition is reopened, the next clear sample recovers it again at once.
 function clearFailure(next, events, kind, target, url, reason, hold = 1) {
@@ -86,7 +99,7 @@ function evaluateGauges(next, events, counts, config, target, url) {
     label: 'active connections',
     target,
     url,
-    hold: recoverAfter(config),
+    config,
   });
   evaluateGauge(next, events, {
     kind: 'waiting',
@@ -95,7 +108,7 @@ function evaluateGauges(next, events, counts, config, target, url) {
     label: 'waiting connections',
     target,
     url,
-    hold: recoverAfter(config),
+    config,
   });
   evaluateGauge(next, events, {
     kind: 'reading',
@@ -104,7 +117,7 @@ function evaluateGauges(next, events, counts, config, target, url) {
     label: 'reading connections',
     target,
     url,
-    hold: recoverAfter(config),
+    config,
   });
   evaluateGauge(next, events, {
     kind: 'writing',
@@ -113,17 +126,19 @@ function evaluateGauges(next, events, counts, config, target, url) {
     label: 'writing connections',
     target,
     url,
-    hold: recoverAfter(config),
+    config,
   });
 }
 
-function evaluateGauge(next, events, { kind, threshold, value, label, target, url, hold }) {
+function evaluateGauge(next, events, { kind, threshold, value, label, target, url, config }) {
   const firing = threshold > 0 && value >= threshold;
   if (firing) {
+    if (!confirmed(next, kind, config, next.open[kind])) return;
     setFailure(next, events, kind, target, url, `${label} ${value} reached ${threshold}`);
     return;
   }
-  clearFailure(next, events, kind, target, url, `${label} ${value} are below ${threshold}`, hold);
+  next.failStreak[kind] = 0;
+  clearFailure(next, events, kind, target, url, `${label} ${value} are below ${threshold}`, recoverAfter(config));
 }
 
 // Every stub_status fetch and every probe is itself counted in `requests`, so
@@ -184,6 +199,14 @@ export function decideUrl(state, observation, config, at) {
   if (observation.type === 'down' || observation.type === 'bad_status_page') {
     next.quietSamples = 0;
     if (next.lastGood) next.missedCycles += 1;
+    // `down` and `bad_status_page` share one streak, so a page that alternates
+    // between them still confirms. A failed fetch says nothing about a gauge,
+    // so it ends every gauge streak.
+    next.failStreak = { fetch: next.failStreak.fetch ?? 0 };
+    const isOpen = next.open.down || next.open.bad_status_page;
+    if (!confirmed(next, 'fetch', config, isOpen)) {
+      return { state: next, events, record: { url, state: observation.type, restart: false } };
+    }
   }
 
   if (observation.type === 'down') {
@@ -200,6 +223,7 @@ export function decideUrl(state, observation, config, at) {
   }
 
   const hold = recoverAfter(config);
+  next.failStreak.fetch = 0;
   clearFailure(next, events, 'down', target, url, 'stub_status is reachable', hold);
   clearFailure(next, events, 'bad_status_page', target, url, 'stub_status page is valid', hold);
 
@@ -314,23 +338,32 @@ export function decideLag(open, skipped, min) {
   return { open: false, events: [] };
 }
 
-export function decideProbe(open, result, url, { hold = 1, clearStreak = 0 } = {}) {
+export function decideProbe(open, result, url, {
+  hold = 1,
+  clearStreak = 0,
+  confirm = 1,
+  failStreak = 0,
+} = {}) {
   const target = displayUrl(url);
   const statusText = result.status == null ? (result.error ?? 'error') : String(result.status);
   const reason = `${statusText} ${target}`;
   if (result.ok) {
-    if (!open) return { open: false, clearStreak, events: [] };
+    if (!open) return { open: false, clearStreak, failStreak: 0, events: [] };
     const streak = clearStreak + 1;
-    if (streak < hold) return { open: true, clearStreak: streak, events: [] };
+    if (streak < hold) return { open: true, clearStreak: streak, failStreak: 0, events: [] };
     return {
       open: false,
       clearStreak: streak,
+      failStreak: 0,
       events: [recoverEvent('probe', target, reason)],
     };
   }
+  const fails = failStreak + 1;
+  if (!open && fails < confirm) return { open: false, clearStreak: 0, failStreak: fails, events: [] };
   return {
     open: true,
     clearStreak: 0,
+    failStreak: fails,
     events: [{
       scope: 'probe',
       kind: 'probe',
@@ -441,12 +474,35 @@ export function decidePid(state, result) {
   };
 }
 
-// stub_status counters reset and the master pid changes on the same restart.
-// Fold the pid change into the counter restart so one restart posts once.
+// Status URLs on one origin read the same counters, and the master pid changes
+// on the same restart, so one NGINX restart posts one message.
 export function mergeRestarts(events) {
+  const byOrigin = new Map();
+  const dropped = new Set();
+  for (const event of events) {
+    if (event.scope !== 'url' || event.kind !== 'restart') continue;
+    const { origin, pathname } = new URL(event.url);
+    const first = byOrigin.get(origin);
+    if (first) {
+      first.reason = `${first.reason}; also seen at ${pathname}`;
+      dropped.add(event);
+    } else {
+      byOrigin.set(origin, event);
+    }
+  }
   const pidRestart = events.find((event) => event.scope === 'pid' && event.kind === 'restart');
-  const urlRestarts = events.filter((event) => event.scope === 'url' && event.kind === 'restart');
-  if (!pidRestart || urlRestarts.length === 0) return events;
-  for (const event of urlRestarts) event.reason = `${event.reason}; ${pidRestart.reason}`;
-  return events.filter((event) => event !== pidRestart);
+  if (pidRestart && byOrigin.size > 0) {
+    for (const event of byOrigin.values()) event.reason = `${event.reason}; ${pidRestart.reason}`;
+    dropped.add(pidRestart);
+  }
+  return events.filter((event) => !dropped.has(event));
+}
+
+export function formatDuration(ms) {
+  const minutes = Math.floor(Math.max(0, ms) / 60_000);
+  if (minutes < 1) return 'under 1m';
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h ${minutes % 60}m`;
+  return `${Math.floor(hours / 24)}d ${hours % 24}h`;
 }

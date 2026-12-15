@@ -5,6 +5,7 @@ import {
   decidePid,
   decideProbe,
   decideUrl,
+  formatDuration,
   initialPidState,
   initialUrlState,
   mergeRestarts,
@@ -241,7 +242,7 @@ test('a probe recovery waits for the hold', () => {
 });
 
 test('a pid change is folded into the counter restart of the same cycle', () => {
-  const urlRestart = { scope: 'url', kind: 'restart', target: URL, reason: 'counters moved backward' };
+  const urlRestart = { scope: 'url', url: URL, kind: 'restart', target: URL, reason: 'counters moved backward' };
   const pidRestart = { scope: 'pid', kind: 'restart', target: 'nginx-pid', reason: 'master pid changed from 1 to 2' };
   const merged = mergeRestarts([urlRestart, pidRestart]);
   assert.equal(merged.length, 1);
@@ -325,4 +326,66 @@ test('lag alerts once the skipped count reaches the minimum and recovers at zero
   const recovered = decideLag(true, 0, 1);
   assert.equal(recovered.open, false);
   assert.equal(recovered.events[0].recovery, true);
+});
+
+test('down and a bad page share the confirmation streak', () => {
+  const cfg = config({ alertAfterSamples: 3 });
+  let state = initialUrlState();
+  const seen = [];
+  for (const type of ['down', 'bad_status_page', 'down']) {
+    const decided = decideUrl(state, { type, url: URL }, cfg, 0);
+    state = decided.state;
+    seen.push(kinds(decided.events));
+    assert.equal(decided.record.state, type);
+  }
+  assert.deepEqual(seen, [[], [], ['down']]);
+  const switched = decideUrl(state, { type: 'bad_status_page', url: URL }, cfg, 0);
+  assert.deepEqual(kinds(switched.events), ['bad_status_page']);
+});
+
+test('a gauge waits for consecutive samples and a failed fetch ends the streak', () => {
+  const cfg = config({ alertAfterSamples: 2, activeConnectionsThreshold: 10 });
+  let state = initialUrlState();
+  const step = (observation) => {
+    const decided = decideUrl(state, { url: URL, ...observation }, cfg, 0);
+    state = decided.state;
+    return kinds(decided.events);
+  };
+  const high = { type: 'ok', sample: sample({ active: 12 }) };
+  assert.deepEqual(step(high), []);
+  assert.deepEqual(step({ type: 'down' }), []);
+  assert.deepEqual(step(high), []);
+  assert.deepEqual(step(high), ['active']);
+});
+
+test('dropped alerts on the first interval whatever the confirmation count is', () => {
+  const cfg = config({ alertAfterSamples: 5 });
+  const { state } = decideUrl(initialUrlState(), { type: 'ok', url: URL, sample: sample() }, cfg, 0);
+  const next = decideUrl(state, { type: 'ok', url: URL, sample: sample({ accepts: 103 }) }, cfg, 60_000);
+  assert.deepEqual(kinds(next.events), ['dropped']);
+});
+
+test('a probe waits for the confirmation count', () => {
+  const failed = { ok: false, status: 502 };
+  const first = decideProbe(false, failed, 'http://127.0.0.1/', { confirm: 2 });
+  assert.deepEqual([first.open, first.events.length], [false, 0]);
+  const second = decideProbe(false, failed, 'http://127.0.0.1/', { confirm: 2, failStreak: first.failStreak });
+  assert.deepEqual([second.open, second.events.length], [true, 1]);
+});
+
+test('restarts on one origin merge and another origin stays separate', () => {
+  const restart = (url) => ({ scope: 'url', kind: 'restart', url, target: url, reason: 'counters moved backward' });
+  const merged = mergeRestarts([
+    restart('http://127.0.0.1/a'),
+    restart('http://127.0.0.1/b'),
+    restart('http://127.0.0.1:81/a'),
+  ]);
+  assert.deepEqual(merged.map((event) => [event.url, event.reason]), [
+    ['http://127.0.0.1/a', 'counters moved backward; also seen at /b'],
+    ['http://127.0.0.1:81/a', 'counters moved backward'],
+  ]);
+});
+
+test('formats how long a condition was open', () => {
+  assert.deepEqual([0, 12, 125, 1500].map((minutes) => formatDuration(minutes * 60_000)), ['under 1m', '12m', '2h 5m', '1d 1h']);
 });
