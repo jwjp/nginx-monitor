@@ -1,7 +1,13 @@
 import http from 'node:http';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { diffSamples, fetchAllStatus, fetchStubStatus, parseStubStatus } from '../src/stub-status.js';
+import {
+  diffSamples,
+  fetchAllStatus,
+  fetchStubStatus,
+  parseStubStatus,
+  recheckDropped,
+} from '../src/stub-status.js';
 
 const OFFICIAL = `Active connections: 291
 server accepts handled requests
@@ -175,4 +181,23 @@ test('ordered fetches reach one origin one at a time and keep the URL order', as
   };
   assert.equal(await run(true), 1);
   assert.equal(await run(false), 2);
+});
+
+test('a gap that closes on a recheck is not a drop, and one that stays is', async () => {
+  const url = 'http://127.0.0.1/nginx_status';
+  const at = (accepts, handled) => ({ type: 'ok', url, sample: { accepts, handled, requests: accepts } });
+  const lastGood = { accepts: 10, handled: 8, requests: 10 };
+  const run = async (first, answers, { min = 1, base = lastGood } = {}) => {
+    let fetches = 0;
+    const result = await recheckDropped(first, base, min, async () => answers[fetches++]);
+    return [result.sample?.handled ?? result.type, fetches];
+  };
+  assert.deepEqual(await run(at(20, 17), [at(22, 20)]), [20, 1]);
+  assert.deepEqual(await run(at(20, 17), [at(22, 19), at(24, 21)]), [21, 2]);
+  assert.deepEqual(await run(at(20, 18), []), [18, 0]);
+  assert.deepEqual(await run(at(20, 17), [{ type: 'down' }]), [17, 1]);
+  assert.deepEqual(await run(at(5, 4), []), [4, 0]);
+  assert.deepEqual(await run(at(20, 17), [], { min: 0 }), [17, 0]);
+  assert.deepEqual(await run(at(20, 17), [], { base: null }), [17, 0]);
+  assert.deepEqual(await run({ type: 'down', url }, []), ['down', 0]);
 });

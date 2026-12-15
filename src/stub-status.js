@@ -126,6 +126,24 @@ export async function fetchAllStatus(urls, options, { ordered = false } = {}) {
   return urls.map((url) => results.get(url));
 }
 
+const DROP_RECHECKS = 2;
+
+// NGINX updates accepts and handled one after the other, so a busy server shows
+// connections between the two. Those are handled a moment later, but a dropped
+// connection stays in the gap, so the gap is read again before it counts.
+export async function recheckDropped(observation, lastGood, min, fetchAgain) {
+  let current = observation;
+  for (let i = 0; i < DROP_RECHECKS; i += 1) {
+    if (!(min > 0) || !lastGood || current.type !== 'ok') return current;
+    const diff = diffSamples(lastGood, current.sample);
+    if (diff.restart || diff.dropped < min) return current;
+    const again = await fetchAgain(observation.url);
+    if (again.type !== 'ok') return current;
+    current = { url: observation.url, ...again };
+  }
+  return current;
+}
+
 export async function fetchStubStatus(url, { timeoutMs, fetchImpl = globalThis.fetch }) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);

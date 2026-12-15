@@ -34,7 +34,7 @@ import {
   sendSlack,
 } from './src/slack.js';
 import { createStatusServer } from './src/status-server.js';
-import { fetchAllStatus } from './src/stub-status.js';
+import { fetchAllStatus, fetchStubStatus, recheckDropped } from './src/stub-status.js';
 import { summarize } from './src/summary.js';
 
 export function createContext(config, overrides = {}) {
@@ -156,13 +156,18 @@ async function runCycleBody(ctx) {
   ctx.lagOpen = lag.open;
   const events = [...lag.events];
   const statuses = [];
-  const observations = await fetchAllStatus(config.statusUrls, {
-    timeoutMs: config.statusTimeoutMs,
-    fetchImpl: ctx.fetchImpl,
-  }, { ordered: config.requestStallEnabled });
+  const fetchOptions = { timeoutMs: config.statusTimeoutMs, fetchImpl: ctx.fetchImpl };
+  const observations = await fetchAllStatus(config.statusUrls, fetchOptions, { ordered: config.requestStallEnabled });
 
-  for (const observation of observations) {
-    const decided = decideUrl(ctx.urlStates.get(observation.url), observation, config, at);
+  for (const observed of observations) {
+    const state = ctx.urlStates.get(observed.url);
+    const observation = await recheckDropped(
+      observed,
+      state.lastGood,
+      config.droppedConnectionsMin,
+      (url) => fetchStubStatus(url, fetchOptions),
+    );
+    const decided = decideUrl(state, observation, config, at);
     ctx.urlStates.set(observation.url, decided.state);
     statuses.push(decided.record);
     events.push(...decided.events);

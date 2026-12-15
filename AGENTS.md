@@ -92,7 +92,7 @@ The first good sample for a URL is a baseline, unless startup restored one. It p
 
 If any cumulative counter moves backward, or the new accepts value is less than the previous one, NGINX restarted or the counters reset. Emit `restart`, store the new sample as the baseline, and do not treat the jump as dropped connections.
 
-`dropped = delta(accepts) - delta(handled)`. Alert `dropped` when `dropped >= DROPPED_CONNECTIONS_MIN` and the minimum is greater than 0.
+`dropped = delta(accepts) - delta(handled)`. Alert `dropped` when `dropped >= DROPPED_CONNECTIONS_MIN` and the minimum is greater than 0. NGINX updates accepts and handled one after the other, so a busy server shows a gap that closes a moment later. When a sample reaches the minimum, fetch the page again, at most twice, and use the newest good sample. Only a gap that is still there counts.
 
 Alert `active` when the threshold is greater than 0 and `active >= threshold`. Alert `waiting`, `reading`, and `writing` the same way. A threshold of 0 disables that alert. The first good sample can raise these gauge alerts.
 
@@ -211,6 +211,7 @@ Cover at least:
 - Rates alert above the maximum and below the minimum, and 0 disables them.
 - The probe sends `PROBE_HOST`, verifies the certificate against it, and reports the expiry. `slow` stays open while the probe gets no response, and `cert` repeats daily.
 - A due summary is sent once, survives a failed post, and counts only the last 24 hours.
+- A gap between accepts and handled that closes on a recheck does not alert, and one that stays does.
 
 Do not add a test that calls `hooks.slack.com`.
 
