@@ -1,17 +1,19 @@
 // Runs real cycles against a real NGINX container. Slack is replaced in memory.
 // Usage: NGINX_CONTAINER=<name> node integration/nginx.mjs
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { createContext, runCycle } from '../nginx-monitor.js';
 import { loadConfig } from '../src/config.js';
 
 const container = process.env.NGINX_CONTAINER;
 assert.ok(container, 'NGINX_CONTAINER is required');
 const statusUrl = process.env.STATUS_URL || 'http://127.0.0.1/nginx_status';
-const docker = (...args) => execFileSync('docker', args, { stdio: 'ignore' });
+// Asynchronous, so fetch can notice the connections that NGINX closes meanwhile.
+const docker = (...args) => promisify(execFile)('docker', args);
 const dir = await mkdtemp(path.join(tmpdir(), 'nginx-monitor-integration-'));
 const posts = [];
 
@@ -47,7 +49,7 @@ async function waitForStatus() {
 // They are opened inside the container, because a published port can go through
 // a proxy that hides the limit.
 function exhaustConnections() {
-  docker('exec', container, 'sh', '-c', `
+  return docker('exec', container, 'sh', '-c', `
     for i in $(seq 60); do
       (printf 'GET / HTTP/1.1\\r\\n'; sleep 2) | nc 127.0.0.1 80 >/dev/null 2>&1 &
     done
@@ -60,14 +62,14 @@ try {
   assert.deepEqual(await cycle(), [], 'a healthy NGINX is quiet');
   assert.equal(ctx.urlStates.get(statusUrl).lastGood.writing, 1);
 
-  exhaustConnections();
+  await exhaustConnections();
   assert.deepEqual(await cycle(), ['dropped'], 'exhausted worker_connections are a drop');
   assert.deepEqual(await cycle(), ['dropped recovered']);
 
-  docker('stop', container);
+  await docker('stop', container);
   assert.deepEqual(await cycle(), ['down']);
 
-  docker('start', container);
+  await docker('start', container);
   await waitForStatus();
   assert.deepEqual(await cycle(), ['down recovered', 'restart']);
   console.log('integration passed');
