@@ -530,3 +530,25 @@ test('health fails for a stuck cycle and for a cycle that threw', async () => {
     assert.equal(isHealthy(ctx), false);
   });
 });
+
+test('a due summary is sent once by the next cycle and retried when Slack fails', async () => {
+  await withStatus(async ({ ctx, slack, setFailSlack, advance }) => {
+    await runCycle(ctx);
+    advance();
+    ctx.summaryDue = true;
+    setFailSlack(true);
+    await runCycle(ctx);
+    assert.equal(ctx.summaryDue, false);
+    assert.equal(slack.length, 0);
+    setFailSlack(false);
+    advance();
+    await runCycle(ctx);
+    assert.equal(slack.length, 1);
+    assert.match(slack[0], /nginx-monitor summary\n/);
+    assert.match(slack[0], /last 24h: 1 cycles\n.*1\/1 samples ok/);
+    assert.match(slack[0], /delivered late at/);
+    advance();
+    await runCycle(ctx);
+    assert.equal(slack.length, 1);
+  });
+});

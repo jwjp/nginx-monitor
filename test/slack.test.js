@@ -177,3 +177,10 @@ test('a Slack failure is described by its status or code and not by the webhook'
   assert.equal(describeSlackError(network, 1000), 'ENOTFOUND');
   assert.equal(describeSlackError(new Error(WEBHOOK), 1000), 'network error');
 });
+
+test('an alert with its own repeat interval waits for the longer one', () => {
+  const event = { target: 'https://127.0.0.1/', kind: 'cert', repeatMs: 86_400_000 };
+  const first = gateAlert({}, event, 0, 900_000);
+  assert.equal(gateAlert(first.sent, event, 900_000, 900_000).send, false);
+  assert.equal(gateAlert(first.sent, event, 86_400_000, 900_000).send, true);
+});

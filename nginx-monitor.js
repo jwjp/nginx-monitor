@@ -5,14 +5,17 @@ import cron from 'node-cron';
 import { isLoopbackHost, loadConfig } from './src/config.js';
 import {
   alertAfter,
+  decideCert,
   decideConfigTest,
   decideLag,
   decidePid,
   decideProbe,
+  decideSlow,
   decideUrl,
   formatDuration,
   mergeRestarts,
   recoverAfter,
+  initialCondition,
   initialPidState,
   initialUrlState,
 } from './src/decide.js';
@@ -32,6 +35,7 @@ import {
 } from './src/slack.js';
 import { createStatusServer } from './src/status-server.js';
 import { fetchAllStatus } from './src/stub-status.js';
+import { summarize } from './src/summary.js';
 
 export function createContext(config, overrides = {}) {
   return {
@@ -40,6 +44,9 @@ export function createContext(config, overrides = {}) {
     probeOpen: false,
     probeClearStreak: 0,
     probeFailStreak: 0,
+    slow: initialCondition(),
+    cert: initialCondition(),
+    summaryDue: false,
     configTestOpen: false,
     pidState: initialPidState(),
     sent: {},
@@ -63,6 +70,9 @@ function reopen(ctx, event) {
     return;
   }
   if (event.scope === 'probe') ctx.probeOpen = true;
+  if (event.scope === 'slow' || event.scope === 'cert') {
+    ctx[event.scope] = { ...ctx[event.scope], open: true };
+  }
   if (event.scope === 'nginx-test') ctx.configTestOpen = true;
   if (event.scope === 'pid') ctx.pidState = { ...ctx.pidState, open: true };
   if (event.scope === 'monitor') ctx.lagOpen = true;
@@ -81,6 +91,9 @@ export function openConditions(ctx) {
   }
   if (ctx.probeOpen && ctx.config.probeUrl) {
     open.push({ target: displayUrl(ctx.config.probeUrl), kind: 'probe' });
+  }
+  for (const kind of ['slow', 'cert']) {
+    if (ctx[kind]?.open) open.push({ target: displayUrl(ctx.config.probeUrl), kind });
   }
   if (ctx.configTestOpen) open.push({ target: 'nginx', kind: 'config_test' });
   if (ctx.pidState?.open) open.push({ target: 'nginx-pid', kind: 'config_test' });
@@ -128,7 +141,7 @@ function trackOpenedAt(ctx, events) {
     } else if (event.recovery) {
       const openedAt = ctx.openedAt[key];
       if (openedAt !== undefined) event.reason += ` (open for ${formatDuration(event.at - openedAt)})`;
-    } else if (event.kind !== 'restart') {
+    } else if (event.kind !== 'restart' && event.kind !== 'summary') {
       ctx.openedAt[key] ??= event.at;
     }
   }
@@ -160,19 +173,29 @@ async function runCycleBody(ctx) {
     const result = await fetchProbe(config.probeUrl, {
       timeoutMs: config.probeTimeoutMs,
       ranges: config.probeAcceptedStatuses,
-      fetchImpl: ctx.fetchImpl,
+      host: config.probeHost,
     });
     const decided = decideProbe(ctx.probeOpen, result, config.probeUrl, {
       hold: recoverAfter(config),
       clearStreak: ctx.probeClearStreak ?? 0,
       confirm: alertAfter(config),
       failStreak: ctx.probeFailStreak ?? 0,
+      host: config.probeHost,
     });
     ctx.probeOpen = decided.open;
     ctx.probeClearStreak = decided.clearStreak;
     ctx.probeFailStreak = decided.failStreak;
-    probe = { ok: result.ok, status: result.status };
-    events.push(...decided.events);
+    const slow = decideSlow(ctx.slow, result, config);
+    ctx.slow = slow.state;
+    const cert = decideCert(ctx.cert, result, config, at);
+    ctx.cert = cert.state;
+    probe = {
+      ok: result.ok,
+      status: result.status,
+      durationMs: result.durationMs ?? null,
+      certExpiresAt: result.certExpiresAt == null ? null : new Date(result.certExpiresAt).toISOString(),
+    };
+    events.push(...decided.events, ...slow.events, ...cert.events);
   }
 
   let configTestOk = null;
@@ -193,6 +216,20 @@ async function runCycleBody(ctx) {
     pidCheckOk = decided.pidCheckOk;
     masterPid = decided.masterPid;
     events.push(...decided.events);
+  }
+
+  if (ctx.summaryDue) {
+    ctx.summaryDue = false;
+    const history = await readHistoryFile(config.statusLogFile, ctx.historyFs?.readFile).catch(() => []);
+    events.push({
+      scope: 'monitor',
+      kind: 'summary',
+      target: 'nginx-monitor',
+      recovery: false,
+      release: false,
+      once: false,
+      reason: summarize(history, at),
+    });
   }
 
   const merged = mergeRestarts(events);
@@ -288,9 +325,11 @@ function logStartup(config) {
     `reading ${limit(config.readingConnectionsThreshold)}`,
     `writing ${limit(config.writingConnectionsThreshold)}`,
     `dropped ${limit(config.droppedConnectionsMin)}`,
+    `rate max ${limit(config.requestRateMax)} min ${limit(config.requestRateMin)}`,
     `stall ${config.requestStallEnabled ? limit(config.requestStallWindows) : 'off'}`,
   ].join(' '));
   console.log(`probe ${probe} nginx-t ${nginxTest} pid ${pid} web ${web}`);
+  console.log(`probe slow ${limit(config.probeSlowMs)} cert days ${limit(config.certWarnDays)} summary ${config.summarySchedule ?? 'off'}`);
 }
 
 async function listenStatusServer(config, ctx) {
@@ -332,6 +371,7 @@ export async function stop(state = {}) {
   const timeoutMs = state.timeoutMs ?? SHUTDOWN_WAIT_MS;
   state.stopping = true;
   state.task?.stop?.();
+  state.summaryTask?.stop?.();
   const { ctx } = state;
   if (ctx && ctx.running) {
     const startWait = Date.now();
@@ -413,6 +453,13 @@ export async function start(env = process.env, signalOptions = {}) {
   }
   if (config.runOnce) process.exit(0);
   if (state.stopping) return { ...state, unregister };
+
+  // The next cycle sends the summary, so it shares the queue and the retry.
+  if (config.summarySchedule) {
+    state.summaryTask = cron.schedule(config.summarySchedule, () => {
+      ctx.summaryDue = true;
+    }, { timezone: config.cronTimezone });
+  }
 
   // Overlap is handled by runCycle, which counts the tick as skipped for the
   // lag alert. node-cron's noOverlap would drop that tick uncounted if the

@@ -23,6 +23,10 @@ export const DEFAULTS = {
   probeTimeoutMs: 5000,
   allowRemoteProbe: false,
   probeAcceptedStatuses: '200-399',
+  probeSlowMs: 0,
+  certWarnDays: 0,
+  requestRateMax: 0,
+  requestRateMin: 0,
   nginxTestEnabled: false,
   nginxBin: 'nginx',
   throttleDurationMs: 900000,
@@ -179,6 +183,27 @@ export function ownRequestCounts(statusUrls, probeUrl) {
   return byUrl;
 }
 
+// Five fields only: node-cron also accepts a seconds field, which would
+// let a schedule poll NGINX more than once a minute.
+function assertSchedule(name, value) {
+  let ok = false;
+  try {
+    ok = value.split(/\s+/).length === 5 && cron.validate(value) === true;
+  } catch {
+    ok = false;
+  }
+  if (!ok) throw new ConfigError(`${name} is invalid: ${value}`);
+}
+
+// The value is sent as a header and as the TLS server name.
+function readProbeHost(env) {
+  const value = readString(env, 'PROBE_HOST', null);
+  if (value !== null && !/^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:\d{1,5})?$/i.test(value)) {
+    throw new ConfigError('PROBE_HOST must be a host name with an optional port.');
+  }
+  return value;
+}
+
 function assertTimezone(value) {
   try {
     Intl.DateTimeFormat('en-US', { timeZone: value }).format(0);
@@ -205,18 +230,9 @@ export function loadConfig(env) {
   }
 
   const cronSchedule = readString(env, 'CRON_SCHEDULE', DEFAULTS.cronSchedule);
-  // Five fields only: node-cron also accepts a seconds field, which would
-  // let a schedule poll NGINX more than once a minute.
-  const fields = cronSchedule.split(/\s+/);
-  let cronOk = false;
-  try {
-    cronOk = fields.length === 5 && cron.validate(cronSchedule) === true;
-  } catch {
-    cronOk = false;
-  }
-  if (!cronOk) {
-    throw new ConfigError(`CRON_SCHEDULE is invalid: ${cronSchedule}`);
-  }
+  assertSchedule('CRON_SCHEDULE', cronSchedule);
+  const summarySchedule = readString(env, 'SUMMARY_SCHEDULE', null);
+  if (summarySchedule) assertSchedule('SUMMARY_SCHEDULE', summarySchedule);
   const cronTimezone = readString(env, 'CRON_TIMEZONE', DEFAULTS.cronTimezone);
   assertTimezone(cronTimezone);
 
@@ -232,6 +248,17 @@ export function loadConfig(env) {
     probeAcceptedStatuses = parseAcceptedStatuses(probeSpec);
   } catch {
     throw new ConfigError('PROBE_ACCEPTED_STATUSES must be a status, a list, or a range.');
+  }
+
+  const probeHost = readProbeHost(env);
+  const probeTimeoutMs = readTimeout(env, 'PROBE_TIMEOUT_MS', DEFAULTS.probeTimeoutMs, warnings);
+  const probeSlowMs = readNumber(env, 'PROBE_SLOW_MS', DEFAULTS.probeSlowMs, warnings);
+  const certWarnDays = readNumber(env, 'CERT_WARN_DAYS', DEFAULTS.certWarnDays, warnings);
+  if (probeSlowMs > 0 && probeSlowMs >= probeTimeoutMs) {
+    warnings.push('PROBE_SLOW_MS is not below PROBE_TIMEOUT_MS, so it never alerts');
+  }
+  if (certWarnDays > 0 && !probeUrl?.toLowerCase().startsWith('https:')) {
+    warnings.push('CERT_WARN_DAYS needs an https PROBE_URL, so it never alerts');
   }
 
   const ownRequestsByUrl = ownRequestCounts(statusUrls, probeUrl);
@@ -259,7 +286,13 @@ export function loadConfig(env) {
     recoverAfterSamples: readCount(env, 'RECOVER_AFTER_SAMPLES', DEFAULTS.recoverAfterSamples, warnings),
     ownRequestsByUrl,
     probeUrl,
-    probeTimeoutMs: readTimeout(env, 'PROBE_TIMEOUT_MS', DEFAULTS.probeTimeoutMs, warnings),
+    probeHost,
+    probeTimeoutMs,
+    probeSlowMs,
+    certWarnDays,
+    requestRateMax: readNumber(env, 'REQUEST_RATE_MAX', DEFAULTS.requestRateMax, warnings),
+    requestRateMin: readNumber(env, 'REQUEST_RATE_MIN', DEFAULTS.requestRateMin, warnings),
+    summarySchedule,
     allowRemoteProbe,
     probeAcceptedStatuses,
     nginxTestEnabled: readBoolean(env, 'NGINX_TEST_ENABLED', DEFAULTS.nginxTestEnabled, warnings),

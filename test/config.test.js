@@ -161,3 +161,20 @@ test('MONITOR_NAME defaults to the host name', () => {
   assert.equal(loadConfig(env()).monitorName, hostname());
   assert.equal(loadConfig(env({ MONITOR_NAME: ' web-1 ' })).monitorName, 'web-1');
 });
+
+test('validates PROBE_HOST and SUMMARY_SCHEDULE and warns about checks that cannot fire', () => {
+  assert.throws(() => loadConfig(env({ PROBE_HOST: 'a\r\nb' })), ConfigError);
+  assert.throws(() => loadConfig(env({ PROBE_HOST: 'http://a/' })), ConfigError);
+  assert.throws(() => loadConfig(env({ SUMMARY_SCHEDULE: '0 9 * *' })), ConfigError);
+  const config = loadConfig(env({
+    PROBE_URL: 'http://127.0.0.1/',
+    PROBE_HOST: 'www.example.test:8443',
+    SUMMARY_SCHEDULE: '0 9 * * *',
+    PROBE_SLOW_MS: '5000',
+    CERT_WARN_DAYS: '14',
+  }));
+  assert.equal(config.probeHost, 'www.example.test:8443');
+  assert.equal(config.summarySchedule, '0 9 * * *');
+  assert.equal(config.warnings.length, 2);
+  assert.equal(loadConfig(env()).summarySchedule, null);
+});

@@ -16,6 +16,8 @@ export function initialUrlState() {
       reading: false,
       writing: false,
       stall: false,
+      rate_high: false,
+      rate_low: false,
     },
     failStreak: {},
     clearStreak: {},
@@ -139,6 +141,25 @@ function evaluateGauge(next, events, { kind, threshold, value, label, target, ur
   }
   next.failStreak[kind] = 0;
   clearFailure(next, events, kind, target, url, `${label} ${value} are below ${threshold}`, recoverAfter(config));
+}
+
+// Requests per second over the interval, the monitor's own requests included.
+function evaluateRates(next, events, requestsDelta, elapsed, config, target, url) {
+  if (elapsed <= 0) return;
+  const rate = requestsDelta / elapsed;
+  const max = config.requestRateMax ?? 0;
+  const min = config.requestRateMin ?? 0;
+  const check = (kind, firing, incident, recovery) => {
+    if (firing) {
+      if (confirmed(next, kind, config, next.open[kind])) setFailure(next, events, kind, target, url, incident);
+      return;
+    }
+    next.failStreak[kind] = 0;
+    clearFailure(next, events, kind, target, url, recovery, recoverAfter(config));
+  };
+  const text = `${rate.toFixed(1)} requests/s`;
+  check('rate_high', max > 0 && rate >= max, `${text} reached ${max}`, `${text} is below ${max}`);
+  check('rate_low', min > 0 && rate < min, `${text} fell below ${min}`, `${text} is at least ${min}`);
 }
 
 // Every stub_status fetch and every probe is itself counted in `requests`, so
@@ -283,6 +304,7 @@ export function decideUrl(state, observation, config, at) {
   }
 
   evaluateGauges(next, events, counts, config, target, url);
+  evaluateRates(next, events, diff.requests, elapsed, config, target, url);
   evaluateStall(next, events, diff.requests, config, target, url);
   next.missedCycles = 0;
   next.lastGood = { ...counts, at };
@@ -343,10 +365,11 @@ export function decideProbe(open, result, url, {
   clearStreak = 0,
   confirm = 1,
   failStreak = 0,
+  host = null,
 } = {}) {
   const target = displayUrl(url);
   const statusText = result.status == null ? (result.error ?? 'error') : String(result.status);
-  const reason = `${statusText} ${target}`;
+  const reason = `${statusText} ${target}${host ? ` as ${host}` : ''}`;
   if (result.ok) {
     if (!open) return { open: false, clearStreak, failStreak: 0, events: [] };
     const streak = clearStreak + 1;
@@ -386,6 +409,58 @@ function recoverEvent(scope, target, reason) {
     once: false,
     reason,
   };
+}
+
+export function initialCondition() {
+  return { open: false, failStreak: 0, clearStreak: 0 };
+}
+
+function decideCondition(state, firing, { confirm, hold }, event) {
+  if (firing) {
+    const failStreak = state.failStreak + 1;
+    const open = state.open || failStreak >= confirm;
+    return {
+      state: { open, failStreak, clearStreak: 0 },
+      events: open ? [{ recovery: false, release: false, once: false, ...event }] : [],
+    };
+  }
+  if (!state.open) return { state: { ...state, failStreak: 0 }, events: [] };
+  const clearStreak = state.clearStreak + 1;
+  const open = clearStreak < hold;
+  return {
+    state: { open, failStreak: 0, clearStreak },
+    events: open ? [] : [{ recovery: true, release: false, once: false, ...event }],
+  };
+}
+
+// A probe without a response says nothing about speed, so it only ends the streak.
+export function decideSlow(state, result, config) {
+  const limit = config.probeSlowMs ?? 0;
+  if (limit <= 0) return { state, events: [] };
+  if (result.status == null) return { state: { ...state, failStreak: 0 }, events: [] };
+  const firing = result.durationMs >= limit;
+  return decideCondition(state, firing, { confirm: alertAfter(config), hold: recoverAfter(config) }, {
+    scope: 'slow',
+    kind: 'slow',
+    target: displayUrl(config.probeUrl),
+    reason: `probe took ${result.durationMs} ms, limit ${limit} ms`,
+  });
+}
+
+const DAY_MS = 24 * 60 * 60_000;
+
+export function decideCert(state, result, config, at) {
+  const limit = config.certWarnDays ?? 0;
+  if (limit <= 0 || result.certExpiresAt == null) return { state, events: [] };
+  const left = (result.certExpiresAt - at) / DAY_MS;
+  return decideCondition(state, left < limit, { confirm: 1, hold: recoverAfter(config) }, {
+    scope: 'cert',
+    kind: 'cert',
+    target: displayUrl(config.probeUrl),
+    reason: `certificate expires in ${Math.floor(left)} day(s), on ${new Date(result.certExpiresAt).toISOString().slice(0, 10)}`,
+    // The condition stays true until the renewal, often for days.
+    repeatMs: DAY_MS,
+  });
 }
 
 export function decideConfigTest(open, result) {

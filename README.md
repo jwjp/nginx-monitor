@@ -33,6 +33,8 @@ On each scheduled cycle the runtime:
 - Alerts when accepted connections in the interval exceed handled connections by `DROPPED_CONNECTIONS_MIN`.
 - Alerts when active, waiting, reading, or writing connections cross an operator threshold. All four default to off. The useful number depends on `worker_processes` and `worker_connections`.
 - Optionally requests one probe URL and alerts on a redirect, a transport error, or a status outside the accepted set. A redirect fails even when its status is inside the default `200-399`.
+- Optionally alerts when that probe is slow, or when its certificate is close to expiry. The certificate alert repeats at most once a day.
+- Optionally alerts when requests per second rise above a maximum or fall below a minimum.
 - Optionally runs `nginx -t` and reads the master pid file. Both stay off unless configured, so the process can run without root.
 - Counts a skip when a new cycle is due while the previous one is still running. The next cycle that finishes alerts `lag` once the skipped count reaches `SKIPPED_CYCLES_MIN`. The default is 1, and `0` turns it off. The skipped cycle does not itself call Slack.
 - Appends the sample to a local history file and serves that file on loopback. Each snapshot also records how many cycles were skipped, how many Slack messages are still queued, and which conditions are open.
@@ -115,6 +117,17 @@ WRITING_CONNECTIONS_THRESHOLD=0
 
 A threshold of `0` turns that alert off. Raise `DROPPED_CONNECTIONS_MIN` if a single dropped connection is too noisy for the host. `SKIPPED_CYCLES_MIN=0` turns off the alert that a cycle overlapped the previous one.
 
+To probe one virtual host over loopback, name it with `PROBE_HOST`. The request still goes to the address in `PROBE_URL`, and the certificate is checked against the name:
+
+```env
+PROBE_URL=https://127.0.0.1/health
+PROBE_HOST=www.example.com
+PROBE_SLOW_MS=2000
+CERT_WARN_DAYS=14
+```
+
+`SUMMARY_SCHEDULE=0 9 * * *` posts a summary of the last 24 hours every morning, built from the history file. If it does not arrive, the monitor or its webhook is broken.
+
 Narrow the schedule when a quiet window is intentional:
 
 ```env
@@ -142,7 +155,12 @@ CRON_TIMEZONE=America/New_York
 | `DROPPED_CONNECTIONS_MIN` | `1` | Minimum dropped connections in one interval. `0` disables it. |
 | `REQUEST_STALL_ENABLED` | `false` | Alert when only the monitor's own requests to that origin move the request counter. |
 | `REQUEST_STALL_WINDOWS` | `5` | Consecutive quiet good samples required for a stall alert. |
+| `REQUEST_RATE_MAX` | `0` | Alert at or above this many requests per second. `0` disables it. |
+| `REQUEST_RATE_MIN` | `0` | Alert below this many requests per second. `0` disables it. |
 | `PROBE_URL` | empty | Optional URL requested through NGINX. |
+| `PROBE_HOST` | empty | `Host` header and TLS server name for the probe. A host name with an optional port. |
+| `PROBE_SLOW_MS` | `0` | Alert when the probe takes at least this long. `0` disables it. |
+| `CERT_WARN_DAYS` | `0` | Alert when the certificate of an `https` probe expires in fewer days. `0` disables it. |
 | `PROBE_TIMEOUT_MS` | `5000` | Probe timeout. Same limits as the status timeout. |
 | `ALLOW_REMOTE_PROBE` | `false` | Allow a probe URL that is not loopback. |
 | `PROBE_ACCEPTED_STATUSES` | `200-399` | Accepted probe statuses, as a list or an inclusive range. |
@@ -153,6 +171,7 @@ CRON_TIMEZONE=America/New_York
 | `ALERT_AFTER_SAMPLES` | `1` | Consecutive bad samples before a fetch failure, a connection threshold, or the probe alerts. A whole number of at least 1. |
 | `RECOVER_AFTER_SAMPLES` | `3` | Consecutive good samples before a status or probe condition recovers. A whole number of at least 1. |
 | `SLACK_TIMEOUT_MS` | `10000` | Slack request timeout. Same limits as the status timeout. |
+| `SUMMARY_SCHEDULE` | empty | Five-field cron schedule for a 24-hour summary, in `CRON_TIMEZONE`. |
 | `RUN_ONCE` | `false` | Run one cycle and exit. |
 | `WEB_ENABLED` | `true` | Enable the status HTTP endpoint. |
 | `HOST` | `127.0.0.1` | Bind address for the status endpoint. |
@@ -210,7 +229,7 @@ On a host that already uses PM2, an optional ecosystem file may supervise the sa
 - Serve `stub_status` on localhost only. The monitor refuses a non-loopback status or probe URL unless the matching allow flag is set.
 - Status fetches and probes do not follow redirects.
 - Slack, logs, and the history file show the probe URL without its query. A status URL is shown in full, so do not put a secret in it.
-- The history file stores counts, deltas, probe status codes, check booleans, the master pid when known, skipped cycles, the queued Slack count, and open conditions as target and kind. It does not store request URIs, client addresses, command output, alert text, or the webhook.
+- The history file stores counts, deltas, probe status codes, durations, and certificate expiry times, check booleans, the master pid when known, skipped cycles, the queued Slack count, and open conditions as target and kind. It does not store request URIs, client addresses, command output, alert text, or the webhook.
 - The monitor never reloads or restarts NGINX.
 - Run the process as an unprivileged user that can read the status page.
 
