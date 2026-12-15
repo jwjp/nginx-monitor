@@ -219,7 +219,18 @@ npm start
 
 `npm start`는 `node nginx-monitor.js`를 실행합니다. PM2가 필요하지 않습니다. `npm test`는 `node --test`를 쓰며 Slack이나 NGINX를 호출하지 않습니다.
 
-문서에 적은 감독 프로세스는 systemd입니다. 예시 유닛은 `Restart=on-failure`, 권한 없는 사용자, `NoNewPrivileges=true`를 씁니다. NGINX가 다운된 것이 프로세스의 실패 종료가 되면 안 됩니다.
+문서에 적은 감독 프로세스는 systemd입니다. 저장소가 `/opt/nginx-monitor`에 있을 때:
+
+```bash
+sudo useradd --system --shell /usr/sbin/nologin nginx-monitor
+cd /opt/nginx-monitor && sudo npm ci --omit=dev
+sudo cp .env.example .env
+sudo chmod 600 .env   # 그다음 SLACK_WEBHOOK_URL을 설정합니다
+sudo cp examples/nginx-monitor.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now nginx-monitor
+```
+
+예시 유닛은 `Restart=on-failure`와 권한 없는 사용자를 쓰고, 이력 파일을 쓰는 `/var/lib/nginx-monitor`를 뺀 파일 시스템을 읽기 전용으로 둡니다. `nginx -t`는 NGINX 로그와 키를 열기 위해 보통 root가 필요하므로, 이 유닛에서는 `NGINX_TEST_ENABLED`를 꺼 둡니다. NGINX가 다운된 것이 프로세스의 실패 종료가 되면 안 됩니다.
 
 이미 PM2를 쓰는 호스트에서는 선택적 ecosystem 파일이 같은 Node 프로세스를 `nginx-monitor`라는 이름으로 감독할 수 있습니다.
 
