@@ -486,7 +486,8 @@ function invokedDirectly() {
 }
 
 if (invokedDirectly()) {
-  dotenv.config({ quiet: true });
+  // dotenv 18 reads DOTENV_OVERRIDE from the environment unless this is set.
+  dotenv.config({ quiet: true, override: false });
   start().catch((error) => {
     console.error(error.message);
     process.exit(1);

@@ -1,4 +1,8 @@
-import { hostname } from 'node:os';
+import { spawnSync } from 'node:child_process';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { hostname, tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ConfigError, loadConfig, ownRequestCounts, validateFetchUrl } from '../src/config.js';
@@ -177,4 +181,25 @@ test('validates PROBE_HOST and SUMMARY_SCHEDULE and warns about checks that cann
   assert.equal(config.summarySchedule, '0 9 * * *');
   assert.equal(config.warnings.length, 2);
   assert.equal(loadConfig(env()).summarySchedule, null);
+});
+
+test('.env never replaces a variable that is already set', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'nginx-monitor-env-'));
+  try {
+    await writeFile(path.join(dir, '.env'), 'CRON_SCHEDULE=from-file\n');
+    const result = spawnSync(process.execPath, [fileURLToPath(new URL('../nginx-monitor.js', import.meta.url))], {
+      cwd: dir,
+      env: {
+        ...process.env,
+        DOTENV_OVERRIDE: 'true',
+        SLACK_WEBHOOK_URL: WEBHOOK,
+        CRON_SCHEDULE: 'from-environment',
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /CRON_SCHEDULE is invalid: from-environment/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
