@@ -48,6 +48,8 @@ src/restore.js            # state rebuilt from the history file at startup
 src/summary.js            # text of the scheduled summary
 src/status-server.js      # GET /healthz and GET /status
 test/*.test.js            # node:test, no live NGINX and no live Slack
+integration/nginx.mjs     # CI only: real cycles against an NGINX container
+integration/nginx.conf
 examples/nginx-stub-status.conf
 examples/nginx-monitor.service
 examples/ecosystem.config.cjs
@@ -183,7 +185,7 @@ Defaults are the values in [.env.example](.env.example) and the table in the REA
 
 ## Tests
 
-Use `node:test` and `node:assert/strict`. No test runner dependency. Tests must pass without NGINX, Slack, or a network listener except where a test binds `127.0.0.1` to an ephemeral port.
+Use `node:test` and `node:assert/strict`. No test runner dependency. Tests must pass without NGINX, Slack, or a network listener except where a test binds `127.0.0.1` to an ephemeral port. `integration/` is outside `npm test`. CI runs it against an NGINX container that uses the example `stub_status` location, and it checks a real drop, a stop, and a restart.
 
 Cover at least:
 
@@ -212,6 +214,7 @@ Cover at least:
 - The probe sends `PROBE_HOST`, verifies the certificate against it, and reports the expiry. `slow` stays open while the probe gets no response, and `cert` repeats daily.
 - A due summary is sent once, survives a failed post, and counts only the last 24 hours.
 - A gap between accepts and handled that closes on a recheck does not alert, and one that stays does.
+- `start` serves health, survives an unreadable history file, and stops the cycle and summary schedules.
 
 Do not add a test that calls `hooks.slack.com`.
 
@@ -221,7 +224,7 @@ Any behavior change updates `README.md`, `README.ko.md`, `AGENTS.md`, `AGENTS.ko
 
 Examples under `examples/` are configuration the operator copies. They are not installed by the program.
 
-The systemd example uses `Restart=on-failure`, an unprivileged `User=`, and `NoNewPrivileges=true`. The PM2 example is optional and names the process `nginx-monitor`.
+The systemd example uses `Restart=on-failure`, an unprivileged `User=`, `NoNewPrivileges=true`, and `ProtectSystem=strict`. `StateDirectory=` with a matching `WorkingDirectory=` gives the history file a writable place. The PM2 example is optional and names the process `nginx-monitor`.
 
 ## Commits and pull requests
 

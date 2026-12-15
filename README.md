@@ -219,7 +219,18 @@ npm start
 
 `npm start` runs `node nginx-monitor.js`. It does not require PM2. `npm test` uses `node --test` and does not call Slack or NGINX.
 
-systemd is the documented supervisor. The example unit uses `Restart=on-failure`, an unprivileged user, and `NoNewPrivileges=true`. A down NGINX must not be a failing process exit.
+systemd is the documented supervisor. With the repository in `/opt/nginx-monitor`:
+
+```bash
+sudo useradd --system --shell /usr/sbin/nologin nginx-monitor
+cd /opt/nginx-monitor && sudo npm ci --omit=dev
+sudo cp .env.example .env
+sudo chmod 600 .env   # then set SLACK_WEBHOOK_URL
+sudo cp examples/nginx-monitor.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now nginx-monitor
+```
+
+The example unit uses `Restart=on-failure`, an unprivileged user, and a read-only file system except for `/var/lib/nginx-monitor`, where the history file is written. `nginx -t` usually needs root to open the NGINX logs and keys, so leave `NGINX_TEST_ENABLED` off with this unit. A down NGINX must not be a failing process exit.
 
 On a host that already uses PM2, an optional ecosystem file may supervise the same Node process under the name `nginx-monitor`.
 

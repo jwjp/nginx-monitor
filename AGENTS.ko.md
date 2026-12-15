@@ -48,6 +48,8 @@ src/restore.js            # 시작할 때 이력 파일에서 되살리는 상�
 src/summary.js            # 예약된 요약의 문구
 src/status-server.js      # GET /healthz 와 GET /status
 test/*.test.js            # node:test. 실제 NGINX와 실제 Slack은 쓰지 않습니다.
+integration/nginx.mjs     # CI 전용. NGINX 컨테이너에 실제 사이클을 실행합니다.
+integration/nginx.conf
 examples/nginx-stub-status.conf
 examples/nginx-monitor.service
 examples/ecosystem.config.cjs
@@ -183,7 +185,7 @@ pm2-monitor의 인가 동작을 따릅니다. 여기서 다시 구현합니다. 
 
 ## 테스트
 
-`node:test`와 `node:assert/strict`를 씁니다. 테스트 러너 의존성은 두지 않습니다. 테스트가 임시 포트로 `127.0.0.1`에 바인드하는 경우를 제외하면, NGINX, Slack, 네트워크 리스너 없이 통과해야 합니다.
+`node:test`와 `node:assert/strict`를 씁니다. 테스트 러너 의존성은 두지 않습니다. 테스트가 임시 포트로 `127.0.0.1`에 바인드하는 경우를 제외하면, NGINX, Slack, 네트워크 리스너 없이 통과해야 합니다. `integration/`은 `npm test`에 들어가지 않습니다. CI가 예시 `stub_status` location을 쓰는 NGINX 컨테이너에 대해 실행하며, 실제 연결 드롭과 중지와 재시작을 확인합니다.
 
 최소한 다음을 다룹니다.
 
@@ -212,6 +214,7 @@ pm2-monitor의 인가 동작을 따릅니다. 여기서 다시 구현합니다. 
 - 프로브가 `PROBE_HOST`를 보내고, 그 이름으로 인증서를 검증하고, 만료 시각을 알려주는지. 응답이 없는 동안 `slow`가 열린 채로 있는지, `cert`가 하루에 한 번 반복되는지.
 - 때가 된 요약이 한 번 전송되고, 전송 실패 뒤에도 살아남고, 최근 24시간만 세는지.
 - 다시 확인했을 때 사라지는 accepts와 handled의 차이는 알리지 않고, 남아 있는 차이는 알리는지.
+- `start`가 상태 확인을 제공하고, 읽을 수 없는 이력 파일에도 시작하고, 사이클과 요약 스케줄을 멈추는지.
 
 `hooks.slack.com`을 호출하는 테스트는 넣지 않습니다.
 
@@ -221,7 +224,7 @@ pm2-monitor의 인가 동작을 따릅니다. 여기서 다시 구현합니다. 
 
 `examples/` 아래 예시는 운영자가 복사하는 설정입니다. 프로그램이 설치하지 않습니다.
 
-systemd 예시는 `Restart=on-failure`, 권한 없는 `User=`, `NoNewPrivileges=true`를 씁니다. PM2 예시는 선택 사항이고 프로세스 이름은 `nginx-monitor`입니다.
+systemd 예시는 `Restart=on-failure`, 권한 없는 `User=`, `NoNewPrivileges=true`, `ProtectSystem=strict`를 씁니다. `StateDirectory=`와 그에 맞춘 `WorkingDirectory=`가 이력 파일을 쓸 자리를 만듭니다. PM2 예시는 선택 사항이고 프로세스 이름은 `nginx-monitor`입니다.
 
 ## 커밋과 풀 리퀘스트
 
