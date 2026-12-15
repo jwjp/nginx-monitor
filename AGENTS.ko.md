@@ -71,7 +71,7 @@ examples/ecosystem.config.cjs
 
 ## stub_status
 
-`GET`, `redirect: "manual"`, `STATUS_TIMEOUT_MS` 시간 제한, 본문 상한 64 KiB로 가져옵니다. 리다이렉트, 200이 아닌 응답, 시간 초과, 네트워크 오류, 너무 큰 본문은 `down`입니다. `down` 이유에는 원인을 적습니다. 상태 코드, 시간 초과, `ECONNREFUSED` 같은 네트워크 오류 코드, 크기 상한 중 하나입니다. 오류 메시지는 URL을 그대로 담을 수 있으므로 넣지 않습니다.
+`GET`, `redirect: "manual"`, `STATUS_TIMEOUT_MS` 시간 제한, 본문 상한 64 KiB로 가져옵니다. `Connection: close`를 보냅니다. NGINX는 다음 사이클 전에 유휴 연결을 닫을 수 있고, 닫힌 연결을 다시 쓰면 `down`으로 보이기 때문입니다. 리다이렉트, 200이 아닌 응답, 시간 초과, 네트워크 오류, 너무 큰 본문은 `down`입니다. `down` 이유에는 원인을 적습니다. 상태 코드, 시간 초과, `ECONNREFUSED` 같은 네트워크 오류 코드, 크기 상한 중 하나입니다. 오류 메시지는 URL을 그대로 담을 수 있으므로 넣지 않습니다.
 
 공식 본문은 다음과 같습니다.
 

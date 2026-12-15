@@ -151,6 +151,9 @@ export async function fetchStubStatus(url, { timeoutMs, fetchImpl = globalThis.f
     const response = await fetchImpl(url, {
       method: 'GET',
       redirect: 'manual',
+      // NGINX may close an idle connection at any time, and reusing a closed one
+      // would read as `down`.
+      headers: { connection: 'close' },
       signal: controller.signal,
     });
     if (response.status !== 200) {
