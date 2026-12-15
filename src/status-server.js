@@ -30,7 +30,7 @@ function sendJson(res, statusCode, body) {
   res.end(payload);
 }
 
-export function createStatusServer({ host, token, readHistory }) {
+export function createStatusServer({ host, token, readHistory, isHealthy = () => true }) {
   return http.createServer(async (req, res) => {
     let url;
     try {
@@ -46,7 +46,8 @@ export function createStatusServer({ host, token, readHistory }) {
     }
 
     if (url.pathname === '/healthz') {
-      sendJson(res, 200, { ok: true });
+      const ok = isHealthy();
+      sendJson(res, ok ? 200 : 503, { ok });
       return;
     }
 

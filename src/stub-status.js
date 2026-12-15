@@ -1,3 +1,5 @@
+import { describeFetchError } from './net.js';
+
 export const BODY_CAP = 64 * 1024;
 
 const ACTIVE_LINE = /^Active connections: ?(\d+)$/;
@@ -109,6 +111,39 @@ function classify(text) {
   return { type: 'ok', sample: parsed.sample };
 }
 
+// Parallel fetches to one origin reach NGINX in any order, so the number of own
+// requests between two samples would vary. Stall detection needs it constant.
+export async function fetchAllStatus(urls, options, { ordered = false } = {}) {
+  const groups = new Map();
+  for (const url of urls) {
+    const key = ordered ? new URL(url).origin : url;
+    groups.set(key, [...(groups.get(key) ?? []), url]);
+  }
+  const results = new Map();
+  await Promise.all([...groups.values()].map(async (group) => {
+    for (const url of group) results.set(url, { url, ...await fetchStubStatus(url, options) });
+  }));
+  return urls.map((url) => results.get(url));
+}
+
+const DROP_RECHECKS = 2;
+
+// NGINX updates accepts and handled one after the other, so a busy server shows
+// connections between the two. Those are handled a moment later, but a dropped
+// connection stays in the gap, so the gap is read again before it counts.
+export async function recheckDropped(observation, lastGood, min, fetchAgain) {
+  let current = observation;
+  for (let i = 0; i < DROP_RECHECKS; i += 1) {
+    if (!(min > 0) || !lastGood || current.type !== 'ok') return current;
+    const diff = diffSamples(lastGood, current.sample);
+    if (diff.restart || diff.dropped < min) return current;
+    const again = await fetchAgain(observation.url);
+    if (again.type !== 'ok') return current;
+    current = { url: observation.url, ...again };
+  }
+  return current;
+}
+
 export async function fetchStubStatus(url, { timeoutMs, fetchImpl = globalThis.fetch }) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -118,19 +153,16 @@ export async function fetchStubStatus(url, { timeoutMs, fetchImpl = globalThis.f
       redirect: 'manual',
       signal: controller.signal,
     });
-    if (response.status >= 300 && response.status < 400) {
-      await response.body?.cancel();
-      return { type: 'down' };
-    }
     if (response.status !== 200) {
       await response.body?.cancel();
-      return { type: 'down' };
+      const redirect = response.status >= 300 && response.status < 400;
+      return { type: 'down', reason: `${redirect ? 'redirect' : 'HTTP'} ${response.status}` };
     }
     const body = await readCapped(response, BODY_CAP);
-    if (body.oversize) return { type: 'down' };
+    if (body.oversize) return { type: 'down', reason: 'body over 64 KiB' };
     return classify(body.text);
-  } catch {
-    return { type: 'down' };
+  } catch (error) {
+    return { type: 'down', reason: describeFetchError(error, timeoutMs) };
   } finally {
     clearTimeout(timer);
   }

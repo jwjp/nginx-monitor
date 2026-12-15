@@ -1,3 +1,4 @@
+import { hostname } from 'node:os';
 import cron from 'node-cron';
 import { parseAcceptedStatuses } from './probe.js';
 
@@ -17,10 +18,15 @@ export const DEFAULTS = {
   readingConnectionsThreshold: 0,
   writingConnectionsThreshold: 0,
   skippedCyclesMin: 1,
+  alertAfterSamples: 1,
   recoverAfterSamples: 3,
   probeTimeoutMs: 5000,
   allowRemoteProbe: false,
   probeAcceptedStatuses: '200-399',
+  probeSlowMs: 0,
+  certWarnDays: 0,
+  requestRateMax: 0,
+  requestRateMin: 0,
   nginxTestEnabled: false,
   nginxBin: 'nginx',
   throttleDurationMs: 900000,
@@ -53,38 +59,45 @@ function readString(env, name, fallback) {
   return value;
 }
 
-function readBoolean(env, name, fallback) {
+const TRUE_WORDS = ['1', 'true', 'yes', 'on'];
+const FALSE_WORDS = ['0', 'false', 'no', 'off'];
+
+// A mistyped threshold silently falls back to 0, which turns the alert off, so
+// every replaced value is reported at startup. The value itself is not logged.
+function replaced(warnings, name, used) {
+  warnings.push(`${name} is not a valid value; using ${used}`);
+  return used;
+}
+
+function readBoolean(env, name, fallback, warnings) {
   const value = readRaw(env, name);
   if (value === undefined || value === '') return fallback;
-  return ['1', 'true', 'yes', 'on'].includes(value.toLowerCase());
+  const word = value.toLowerCase();
+  if (TRUE_WORDS.includes(word)) return true;
+  return FALSE_WORDS.includes(word) ? false : replaced(warnings, name, false);
 }
 
-function readNumber(env, name, fallback) {
+function readNumber(env, name, fallback, warnings, accepts = () => true) {
   const value = readRaw(env, name);
   if (value === undefined || value === '') return fallback;
-  if (!/^\d+(\.\d+)?$/.test(value)) return fallback;
-  const number = Number(value);
-  if (!Number.isFinite(number)) return fallback;
-  return number;
+  const number = /^\d+(\.\d+)?$/.test(value) ? Number(value) : NaN;
+  return Number.isFinite(number) && accepts(number) ? number : replaced(warnings, name, fallback);
 }
 
-function readCount(env, name, fallback) {
-  const value = readNumber(env, name, fallback);
-  return Number.isInteger(value) && value >= 1 ? value : fallback;
+function readCount(env, name, fallback, warnings) {
+  return readNumber(env, name, fallback, warnings, (value) => Number.isInteger(value) && value >= 1);
 }
 
-function readPort(env, fallback) {
-  const port = readNumber(env, 'PORT', fallback);
-  return Number.isInteger(port) && port <= 65535 ? port : fallback;
+function readPort(env, fallback, warnings) {
+  return readNumber(env, 'PORT', fallback, warnings, (value) => Number.isInteger(value) && value <= 65535);
 }
 
 // setTimeout treats 0 as immediate and anything above 2^31-1 as 1 ms, and
 // either one would turn every check into a timeout.
 export const MAX_TIMEOUT_MS = 2_147_483_647;
 
-function readTimeout(env, name, fallback) {
-  const ms = readNumber(env, name, fallback);
-  return ms > 0 && ms <= MAX_TIMEOUT_MS ? ms : fallback;
+function readTimeout(env, name, fallback, warnings) {
+  return readNumber(env, name, fallback, warnings, (value) => value > 0 && value <= MAX_TIMEOUT_MS);
 }
 
 // Compare URLs the way fetch sees them, so `:80`, host case, or a missing
@@ -170,6 +183,27 @@ export function ownRequestCounts(statusUrls, probeUrl) {
   return byUrl;
 }
 
+// Five fields only: node-cron also accepts a seconds field, which would
+// let a schedule poll NGINX more than once a minute.
+function assertSchedule(name, value) {
+  let ok = false;
+  try {
+    ok = value.split(/\s+/).length === 5 && cron.validate(value) === true;
+  } catch {
+    ok = false;
+  }
+  if (!ok) throw new ConfigError(`${name} is invalid: ${value}`);
+}
+
+// The value is sent as a header and as the TLS server name.
+function readProbeHost(env) {
+  const value = readString(env, 'PROBE_HOST', null);
+  if (value !== null && !/^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:\d{1,5})?$/i.test(value)) {
+    throw new ConfigError('PROBE_HOST must be a host name with an optional port.');
+  }
+  return value;
+}
+
 function assertTimezone(value) {
   try {
     Intl.DateTimeFormat('en-US', { timeZone: value }).format(0);
@@ -183,34 +217,26 @@ function normalizeHost(host) {
 }
 
 export function loadConfig(env) {
+  const warnings = [];
   const slackWebhookUrl = readString(env, 'SLACK_WEBHOOK_URL', '');
   if (!isSlackWebhook(slackWebhookUrl)) {
     throw new ConfigError('SLACK_WEBHOOK_URL must be an https://hooks.slack.com/services/ URL.');
   }
 
-  const allowRemoteStatus = readBoolean(env, 'ALLOW_REMOTE_STATUS', DEFAULTS.allowRemoteStatus);
+  const allowRemoteStatus = readBoolean(env, 'ALLOW_REMOTE_STATUS', DEFAULTS.allowRemoteStatus, warnings);
   const statusUrls = readStatusUrls(env);
   for (const url of statusUrls) {
     validateFetchUrl(url, { allowRemote: allowRemoteStatus, label: 'status URL' });
   }
 
   const cronSchedule = readString(env, 'CRON_SCHEDULE', DEFAULTS.cronSchedule);
-  // Five fields only: node-cron also accepts a seconds field, which would
-  // let a schedule poll NGINX more than once a minute.
-  const fields = cronSchedule.split(/\s+/);
-  let cronOk = false;
-  try {
-    cronOk = fields.length === 5 && cron.validate(cronSchedule) === true;
-  } catch {
-    cronOk = false;
-  }
-  if (!cronOk) {
-    throw new ConfigError(`CRON_SCHEDULE is invalid: ${cronSchedule}`);
-  }
+  assertSchedule('CRON_SCHEDULE', cronSchedule);
+  const summarySchedule = readString(env, 'SUMMARY_SCHEDULE', null);
+  if (summarySchedule) assertSchedule('SUMMARY_SCHEDULE', summarySchedule);
   const cronTimezone = readString(env, 'CRON_TIMEZONE', DEFAULTS.cronTimezone);
   assertTimezone(cronTimezone);
 
-  const allowRemoteProbe = readBoolean(env, 'ALLOW_REMOTE_PROBE', DEFAULTS.allowRemoteProbe);
+  const allowRemoteProbe = readBoolean(env, 'ALLOW_REMOTE_PROBE', DEFAULTS.allowRemoteProbe, warnings);
   const probeRaw = readString(env, 'PROBE_URL', '');
   const probeUrl = probeRaw === ''
     ? null
@@ -224,42 +250,62 @@ export function loadConfig(env) {
     throw new ConfigError('PROBE_ACCEPTED_STATUSES must be a status, a list, or a range.');
   }
 
+  const probeHost = readProbeHost(env);
+  const probeTimeoutMs = readTimeout(env, 'PROBE_TIMEOUT_MS', DEFAULTS.probeTimeoutMs, warnings);
+  const probeSlowMs = readNumber(env, 'PROBE_SLOW_MS', DEFAULTS.probeSlowMs, warnings);
+  const certWarnDays = readNumber(env, 'CERT_WARN_DAYS', DEFAULTS.certWarnDays, warnings);
+  if (probeSlowMs > 0 && probeSlowMs >= probeTimeoutMs) {
+    warnings.push('PROBE_SLOW_MS is not below PROBE_TIMEOUT_MS, so it never alerts');
+  }
+  if (certWarnDays > 0 && !probeUrl?.toLowerCase().startsWith('https:')) {
+    warnings.push('CERT_WARN_DAYS needs an https PROBE_URL, so it never alerts');
+  }
+
   const ownRequestsByUrl = ownRequestCounts(statusUrls, probeUrl);
   const nginxPidRaw = readString(env, 'NGINX_PID_FILE', '');
   const host = normalizeHost(readString(env, 'HOST', DEFAULTS.host));
 
   return {
+    warnings,
+    monitorName: readString(env, 'MONITOR_NAME', hostname()),
     slackWebhookUrl,
     statusUrls,
     allowRemoteStatus,
-    statusTimeoutMs: readTimeout(env, 'STATUS_TIMEOUT_MS', DEFAULTS.statusTimeoutMs),
+    statusTimeoutMs: readTimeout(env, 'STATUS_TIMEOUT_MS', DEFAULTS.statusTimeoutMs, warnings),
     cronSchedule,
     cronTimezone,
-    activeConnectionsThreshold: readNumber(env, 'ACTIVE_CONNECTIONS_THRESHOLD', DEFAULTS.activeConnectionsThreshold),
-    waitingConnectionsThreshold: readNumber(env, 'WAITING_CONNECTIONS_THRESHOLD', DEFAULTS.waitingConnectionsThreshold),
-    droppedConnectionsMin: readNumber(env, 'DROPPED_CONNECTIONS_MIN', DEFAULTS.droppedConnectionsMin),
-    requestStallEnabled: readBoolean(env, 'REQUEST_STALL_ENABLED', DEFAULTS.requestStallEnabled),
-    requestStallWindows: readNumber(env, 'REQUEST_STALL_WINDOWS', DEFAULTS.requestStallWindows),
-    readingConnectionsThreshold: readNumber(env, 'READING_CONNECTIONS_THRESHOLD', DEFAULTS.readingConnectionsThreshold),
-    writingConnectionsThreshold: readNumber(env, 'WRITING_CONNECTIONS_THRESHOLD', DEFAULTS.writingConnectionsThreshold),
-    skippedCyclesMin: readNumber(env, 'SKIPPED_CYCLES_MIN', DEFAULTS.skippedCyclesMin),
-    recoverAfterSamples: readCount(env, 'RECOVER_AFTER_SAMPLES', DEFAULTS.recoverAfterSamples),
+    activeConnectionsThreshold: readNumber(env, 'ACTIVE_CONNECTIONS_THRESHOLD', DEFAULTS.activeConnectionsThreshold, warnings),
+    waitingConnectionsThreshold: readNumber(env, 'WAITING_CONNECTIONS_THRESHOLD', DEFAULTS.waitingConnectionsThreshold, warnings),
+    droppedConnectionsMin: readNumber(env, 'DROPPED_CONNECTIONS_MIN', DEFAULTS.droppedConnectionsMin, warnings),
+    requestStallEnabled: readBoolean(env, 'REQUEST_STALL_ENABLED', DEFAULTS.requestStallEnabled, warnings),
+    requestStallWindows: readNumber(env, 'REQUEST_STALL_WINDOWS', DEFAULTS.requestStallWindows, warnings),
+    readingConnectionsThreshold: readNumber(env, 'READING_CONNECTIONS_THRESHOLD', DEFAULTS.readingConnectionsThreshold, warnings),
+    writingConnectionsThreshold: readNumber(env, 'WRITING_CONNECTIONS_THRESHOLD', DEFAULTS.writingConnectionsThreshold, warnings),
+    skippedCyclesMin: readNumber(env, 'SKIPPED_CYCLES_MIN', DEFAULTS.skippedCyclesMin, warnings),
+    alertAfterSamples: readCount(env, 'ALERT_AFTER_SAMPLES', DEFAULTS.alertAfterSamples, warnings),
+    recoverAfterSamples: readCount(env, 'RECOVER_AFTER_SAMPLES', DEFAULTS.recoverAfterSamples, warnings),
     ownRequestsByUrl,
     probeUrl,
-    probeTimeoutMs: readTimeout(env, 'PROBE_TIMEOUT_MS', DEFAULTS.probeTimeoutMs),
+    probeHost,
+    probeTimeoutMs,
+    probeSlowMs,
+    certWarnDays,
+    requestRateMax: readNumber(env, 'REQUEST_RATE_MAX', DEFAULTS.requestRateMax, warnings),
+    requestRateMin: readNumber(env, 'REQUEST_RATE_MIN', DEFAULTS.requestRateMin, warnings),
+    summarySchedule,
     allowRemoteProbe,
     probeAcceptedStatuses,
-    nginxTestEnabled: readBoolean(env, 'NGINX_TEST_ENABLED', DEFAULTS.nginxTestEnabled),
+    nginxTestEnabled: readBoolean(env, 'NGINX_TEST_ENABLED', DEFAULTS.nginxTestEnabled, warnings),
     nginxBin: readString(env, 'NGINX_BIN', DEFAULTS.nginxBin),
     nginxPidFile: nginxPidRaw === '' ? null : nginxPidRaw,
-    throttleDurationMs: readNumber(env, 'THROTTLE_DURATION_MS', DEFAULTS.throttleDurationMs),
-    slackTimeoutMs: readTimeout(env, 'SLACK_TIMEOUT_MS', DEFAULTS.slackTimeoutMs),
-    runOnce: readBoolean(env, 'RUN_ONCE', DEFAULTS.runOnce),
-    webEnabled: readBoolean(env, 'WEB_ENABLED', DEFAULTS.webEnabled),
+    throttleDurationMs: readNumber(env, 'THROTTLE_DURATION_MS', DEFAULTS.throttleDurationMs, warnings),
+    slackTimeoutMs: readTimeout(env, 'SLACK_TIMEOUT_MS', DEFAULTS.slackTimeoutMs, warnings),
+    runOnce: readBoolean(env, 'RUN_ONCE', DEFAULTS.runOnce, warnings),
+    webEnabled: readBoolean(env, 'WEB_ENABLED', DEFAULTS.webEnabled, warnings),
     host,
-    port: readPort(env, DEFAULTS.port),
+    port: readPort(env, DEFAULTS.port, warnings),
     statusLogFile: readString(env, 'STATUS_LOG_FILE', DEFAULTS.statusLogFile),
-    maxHistory: readNumber(env, 'MAX_HISTORY', DEFAULTS.maxHistory),
+    maxHistory: readNumber(env, 'MAX_HISTORY', DEFAULTS.maxHistory, warnings),
     statusToken: readString(env, 'STATUS_TOKEN', ''),
   };
 }

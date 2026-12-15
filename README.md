@@ -28,11 +28,13 @@ pm2-monitor's default schedule is weekday business hours in `America/New_York`. 
 
 On each scheduled cycle the runtime:
 
-- Fetches `stub_status`. A failed fetch, a redirect, a non-200 response, a timeout, or an oversized body raises a down alert. A 200 body that is not `stub_status` raises a bad-page alert. The next good sample raises a recovery alert for that condition.
+- Fetches `stub_status`. A failed fetch, a redirect, a non-200 response, a timeout, or an oversized body raises a down alert. The alert names the cause, such as `HTTP 403`, `ECONNREFUSED`, or a timeout. A 200 body that is not `stub_status` raises a bad-page alert. The next good sample raises a recovery alert for that condition.
 - Compares counters with the previous good sample. Counters that move backward mean NGINX restarted. That sample becomes the new baseline, and the cycle reports the restart.
-- Alerts when accepted connections in the interval exceed handled connections by `DROPPED_CONNECTIONS_MIN`.
+- Alerts when accepted connections in the interval exceed handled connections by `DROPPED_CONNECTIONS_MIN`. It reads the page again first, because a busy NGINX briefly counts a connection as accepted before it counts it as handled.
 - Alerts when active, waiting, reading, or writing connections cross an operator threshold. All four default to off. The useful number depends on `worker_processes` and `worker_connections`.
 - Optionally requests one probe URL and alerts on a redirect, a transport error, or a status outside the accepted set. A redirect fails even when its status is inside the default `200-399`.
+- Optionally alerts when that probe is slow, or when its certificate is close to expiry. The certificate alert repeats at most once a day.
+- Optionally alerts when requests per second rise above a maximum or fall below a minimum.
 - Optionally runs `nginx -t` and reads the master pid file. Both stay off unless configured, so the process can run without root.
 - Counts a skip when a new cycle is due while the previous one is still running. The next cycle that finishes alerts `lag` once the skipped count reaches `SKIPPED_CYCLES_MIN`. The default is 1, and `0` turns it off. The skipped cycle does not itself call Slack.
 - Appends the sample to a local history file and serves that file on loopback. Each snapshot also records how many cycles were skipped, how many Slack messages are still queued, and which conditions are open.
@@ -40,6 +42,10 @@ On each scheduled cycle the runtime:
 A condition that remains true is throttled. A recovery clears that throttle, so the next incident alerts immediately. A restart is an event, not a condition, so every restart alerts. When the pid check is on, the pid change is added to the counter restart message instead of posting a second one.
 
 A status condition or the probe recovers only after `RECOVER_AFTER_SAMPLES` good samples in a row, 3 by default. A value that flaps around a threshold therefore posts one alert, repeats only on the throttle, and posts one recovery once it has settled. Set it to `1` to recover on the first good sample. `nginx -t`, the pid-file alert, and `lag` always recover on the first good sample.
+
+A single failed sample alerts by default. Set `ALERT_AFTER_SAMPLES=2` to ignore a one-minute blip: a fetch failure, a connection threshold, or the probe then alerts only on the second bad sample in a row. Dropped connections and restarts always alert at once. A recovery message says how long the condition was open.
+
+After a restart, the monitor picks up from its history file when the last snapshot is at most one hour old. It still reports a recovery or an NGINX restart that happened in between. A condition that is still true posts once more.
 
 If Slack rejects or times out an incident post, the alert is kept in memory and retried on the next cycle, with its original time and a `delivered late at` line. If the condition is still true on that cycle, the new alert replaces the queued one and carries the new time. Restarts are never merged, and up to 10 per target wait for delivery. After one failed post, the rest of that cycle's posts wait too, so an unreachable Slack does not slow the sampling. A failed recovery post is not queued: the next good cycle sends a fresh recovery, and if the condition returns first, the new incident alerts without waiting for the throttle. The queue does not survive a process restart.
 
@@ -96,6 +102,10 @@ The configuration contract is [.env.example](.env.example). Keep real values in 
 SLACK_WEBHOOK_URL=https://hooks.slack.com/services/YOUR/WEBHOOK/URL
 ```
 
+Every message starts with `[nginx]` and `MONITOR_NAME`, so several hosts can share one channel. The default is the host name.
+
+A value the monitor cannot use, such as `ACTIVE_CONNECTIONS_THRESHOLD=2,800`, falls back to the default. The startup log warns about it by name and lists the thresholds in effect.
+
 Connection limits come from the NGINX configuration. With 4 workers and `worker_connections 1024`, capacity is 4096 connections. A starting active-connection warning is about 70 percent of that capacity:
 
 ```env
@@ -106,6 +116,17 @@ WRITING_CONNECTIONS_THRESHOLD=0
 ```
 
 A threshold of `0` turns that alert off. Raise `DROPPED_CONNECTIONS_MIN` if a single dropped connection is too noisy for the host. `SKIPPED_CYCLES_MIN=0` turns off the alert that a cycle overlapped the previous one.
+
+To probe one virtual host over loopback, name it with `PROBE_HOST`. The request still goes to the address in `PROBE_URL`, and the certificate is checked against the name:
+
+```env
+PROBE_URL=https://127.0.0.1/health
+PROBE_HOST=www.example.com
+PROBE_SLOW_MS=2000
+CERT_WARN_DAYS=14
+```
+
+`SUMMARY_SCHEDULE=0 9 * * *` posts a summary of the last 24 hours every morning, built from the history file. If it does not arrive, the monitor or its webhook is broken.
 
 Narrow the schedule when a quiet window is intentional:
 
@@ -119,6 +140,7 @@ CRON_TIMEZONE=America/New_York
 | Variable | Default | Description |
 | --- | --- | --- |
 | `SLACK_WEBHOOK_URL` | required | Slack Incoming Webhook URL. |
+| `MONITOR_NAME` | host name | Name shown in every Slack message. |
 | `STATUS_URL` | `http://127.0.0.1/nginx_status` | `stub_status` URL. |
 | `STATUS_URLS` | empty | Extra comma-separated `stub_status` URLs. |
 | `ALLOW_REMOTE_STATUS` | `false` | Allow a status URL that is not loopback. |
@@ -133,7 +155,12 @@ CRON_TIMEZONE=America/New_York
 | `DROPPED_CONNECTIONS_MIN` | `1` | Minimum dropped connections in one interval. `0` disables it. |
 | `REQUEST_STALL_ENABLED` | `false` | Alert when only the monitor's own requests to that origin move the request counter. |
 | `REQUEST_STALL_WINDOWS` | `5` | Consecutive quiet good samples required for a stall alert. |
+| `REQUEST_RATE_MAX` | `0` | Alert at or above this many requests per second. `0` disables it. |
+| `REQUEST_RATE_MIN` | `0` | Alert below this many requests per second. `0` disables it. |
 | `PROBE_URL` | empty | Optional URL requested through NGINX. |
+| `PROBE_HOST` | empty | `Host` header and TLS server name for the probe. A host name with an optional port. |
+| `PROBE_SLOW_MS` | `0` | Alert when the probe takes at least this long. `0` disables it. |
+| `CERT_WARN_DAYS` | `0` | Alert when the certificate of an `https` probe expires in fewer days. `0` disables it. |
 | `PROBE_TIMEOUT_MS` | `5000` | Probe timeout. Same limits as the status timeout. |
 | `ALLOW_REMOTE_PROBE` | `false` | Allow a probe URL that is not loopback. |
 | `PROBE_ACCEPTED_STATUSES` | `200-399` | Accepted probe statuses, as a list or an inclusive range. |
@@ -141,8 +168,10 @@ CRON_TIMEZONE=America/New_York
 | `NGINX_BIN` | `nginx` | NGINX executable used for `nginx -t`. |
 | `NGINX_PID_FILE` | empty | Master pid file, often `/run/nginx.pid`. |
 | `THROTTLE_DURATION_MS` | `900000` | Minimum interval for a repeated alert of the same condition. |
+| `ALERT_AFTER_SAMPLES` | `1` | Consecutive bad samples before a fetch failure, a connection threshold, or the probe alerts. A whole number of at least 1. |
 | `RECOVER_AFTER_SAMPLES` | `3` | Consecutive good samples before a status or probe condition recovers. A whole number of at least 1. |
 | `SLACK_TIMEOUT_MS` | `10000` | Slack request timeout. Same limits as the status timeout. |
+| `SUMMARY_SCHEDULE` | empty | Five-field cron schedule for a 24-hour summary, in `CRON_TIMEZONE`. |
 | `RUN_ONCE` | `false` | Run one cycle and exit. |
 | `WEB_ENABLED` | `true` | Enable the status HTTP endpoint. |
 | `HOST` | `127.0.0.1` | Bind address for the status endpoint. |
@@ -160,7 +189,7 @@ GET /healthz
 GET /status
 ```
 
-`/healthz` answers `{ "ok": true }` and nothing about NGINX. `/status` returns the history file. An optional query parameter `limit` (e.g. `GET /status?limit=10`) returns only the newest N snapshots.
+`/healthz` answers `{ "ok": true }` and nothing about NGINX. It answers 503 when a cycle has been running for more than five minutes or the last cycle failed, for example because the history file cannot be written. Point an external check at it to learn that the monitor itself is broken. `/status` returns the history file. An optional query parameter `limit` (e.g. `GET /status?limit=10`) returns only the newest N snapshots.
 
 The default bind is `127.0.0.1:3032`, one port away from pm2-monitor. On that loopback bind, an empty `STATUS_TOKEN` allows local callers. If `HOST` is anything else, `/status` stays closed until `STATUS_TOKEN` is set.
 
@@ -190,7 +219,18 @@ npm start
 
 `npm start` runs `node nginx-monitor.js`. It does not require PM2. `npm test` uses `node --test` and does not call Slack or NGINX.
 
-systemd is the documented supervisor. The example unit uses `Restart=on-failure`, an unprivileged user, and `NoNewPrivileges=true`. A down NGINX must not be a failing process exit.
+systemd is the documented supervisor. With the repository in `/opt/nginx-monitor`:
+
+```bash
+sudo useradd --system --shell /usr/sbin/nologin nginx-monitor
+cd /opt/nginx-monitor && sudo npm ci --omit=dev
+sudo cp .env.example .env
+sudo chmod 600 .env   # then set SLACK_WEBHOOK_URL
+sudo cp examples/nginx-monitor.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now nginx-monitor
+```
+
+The example unit uses `Restart=on-failure`, an unprivileged user, and a read-only file system except for `/var/lib/nginx-monitor`, where the history file is written. `nginx -t` usually needs root to open the NGINX logs and keys, so leave `NGINX_TEST_ENABLED` off with this unit. A down NGINX must not be a failing process exit.
 
 On a host that already uses PM2, an optional ecosystem file may supervise the same Node process under the name `nginx-monitor`.
 
@@ -199,7 +239,8 @@ On a host that already uses PM2, an optional ecosystem file may supervise the sa
 - Keep the Slack webhook out of git, logs, and Slack message text.
 - Serve `stub_status` on localhost only. The monitor refuses a non-loopback status or probe URL unless the matching allow flag is set.
 - Status fetches and probes do not follow redirects.
-- The history file stores counts, deltas, probe status codes, check booleans, the master pid when known, skipped cycles, the queued Slack count, and open conditions as target and kind. It does not store request URIs, client addresses, command output, alert text, or the webhook.
+- Slack, logs, and the history file show the probe URL without its query. A status URL is shown in full, so do not put a secret in it.
+- The history file stores counts, deltas, probe status codes, durations, and certificate expiry times, check booleans, the master pid when known, skipped cycles, the queued Slack count, and open conditions as target and kind. It does not store request URIs, client addresses, command output, alert text, or the webhook.
 - The monitor never reloads or restarts NGINX.
 - Run the process as an unprivileged user that can read the status page.
 

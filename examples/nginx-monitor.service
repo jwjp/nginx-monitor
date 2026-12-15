@@ -1,15 +1,24 @@
 [Unit]
 Description=NGINX stub_status watchdog
+Wants=network-online.target
 After=network-online.target
 
 [Service]
 Type=simple
 User=nginx-monitor
-WorkingDirectory=/opt/nginx-monitor
+# systemd creates /var/lib/nginx-monitor for this user. The default
+# STATUS_LOG_FILE is relative, so the history file is written there.
+StateDirectory=nginx-monitor
+StateDirectoryMode=0750
+WorkingDirectory=/var/lib/nginx-monitor
 EnvironmentFile=/opt/nginx-monitor/.env
 ExecStart=/usr/bin/node /opt/nginx-monitor/nginx-monitor.js
 Restart=on-failure
+RestartSec=5
 NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
 
 [Install]
 WantedBy=multi-user.target

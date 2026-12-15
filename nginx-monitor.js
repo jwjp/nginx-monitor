@@ -4,20 +4,28 @@ import dotenv from 'dotenv';
 import cron from 'node-cron';
 import { isLoopbackHost, loadConfig } from './src/config.js';
 import {
+  alertAfter,
+  decideCert,
   decideConfigTest,
   decideLag,
   decidePid,
   decideProbe,
+  decideSlow,
   decideUrl,
+  formatDuration,
   mergeRestarts,
   recoverAfter,
+  initialCondition,
   initialPidState,
   initialUrlState,
 } from './src/decide.js';
 import { readHistoryFile, writeHistory } from './src/history.js';
+import { restoreState } from './src/restore.js';
 import { readPidFile, runNginxTest } from './src/nginx-cmd.js';
-import { fetchProbe, stripUserinfo } from './src/probe.js';
+import { displayUrl } from './src/net.js';
+import { fetchProbe } from './src/probe.js';
 import {
+  describeSlackError,
   formatAlert,
   gateAlert,
   orderDeliveries,
@@ -26,7 +34,8 @@ import {
   sendSlack,
 } from './src/slack.js';
 import { createStatusServer } from './src/status-server.js';
-import { fetchStubStatus } from './src/stub-status.js';
+import { fetchAllStatus, fetchStubStatus, recheckDropped } from './src/stub-status.js';
+import { summarize } from './src/summary.js';
 
 export function createContext(config, overrides = {}) {
   return {
@@ -34,11 +43,18 @@ export function createContext(config, overrides = {}) {
     urlStates: new Map(config.statusUrls.map((url) => [url, initialUrlState()])),
     probeOpen: false,
     probeClearStreak: 0,
+    probeFailStreak: 0,
+    slow: initialCondition(),
+    cert: initialCondition(),
+    summaryDue: false,
     configTestOpen: false,
     pidState: initialPidState(),
     sent: {},
     undelivered: {},
+    openedAt: {},
     running: false,
+    cycleStartedAt: null,
+    lastCycleFailed: false,
     skippedCycles: 0,
     lagOpen: false,
     now: () => Date.now(),
@@ -54,6 +70,9 @@ function reopen(ctx, event) {
     return;
   }
   if (event.scope === 'probe') ctx.probeOpen = true;
+  if (event.scope === 'slow' || event.scope === 'cert') {
+    ctx[event.scope] = { ...ctx[event.scope], open: true };
+  }
   if (event.scope === 'nginx-test') ctx.configTestOpen = true;
   if (event.scope === 'pid') ctx.pidState = { ...ctx.pidState, open: true };
   if (event.scope === 'monitor') ctx.lagOpen = true;
@@ -61,18 +80,25 @@ function reopen(ctx, event) {
 
 export function openConditions(ctx) {
   const open = [];
+  const since = (item) => {
+    const openedAt = ctx.openedAt?.[`${item.target}::${item.kind}`];
+    return { ...item, since: openedAt === undefined ? null : new Date(openedAt).toISOString() };
+  };
   for (const [url, state] of ctx.urlStates) {
     for (const [kind, isOpen] of Object.entries(state.open ?? {})) {
       if (isOpen) open.push({ target: url, kind });
     }
   }
   if (ctx.probeOpen && ctx.config.probeUrl) {
-    open.push({ target: stripUserinfo(ctx.config.probeUrl), kind: 'probe' });
+    open.push({ target: displayUrl(ctx.config.probeUrl), kind: 'probe' });
+  }
+  for (const kind of ['slow', 'cert']) {
+    if (ctx[kind]?.open) open.push({ target: displayUrl(ctx.config.probeUrl), kind });
   }
   if (ctx.configTestOpen) open.push({ target: 'nginx', kind: 'config_test' });
   if (ctx.pidState?.open) open.push({ target: 'nginx-pid', kind: 'config_test' });
   if (ctx.lagOpen) open.push({ target: 'nginx-monitor', kind: 'lag' });
-  return open;
+  return open.map(since);
 }
 
 export async function runCycle(ctx) {
@@ -82,10 +108,42 @@ export async function runCycle(ctx) {
     return;
   }
   ctx.running = true;
+  ctx.cycleStartedAt = ctx.now();
   try {
     await runCycleBody(ctx);
+    ctx.lastCycleFailed = false;
+  } catch (error) {
+    ctx.lastCycleFailed = true;
+    throw error;
   } finally {
     ctx.running = false;
+  }
+}
+
+// Far longer than every timeout of one cycle added up with the default values.
+export const STUCK_CYCLE_MS = 5 * 60_000;
+
+// A cycle that never finishes cannot report itself, because `lag` is sent by
+// the next cycle that completes.
+export function isHealthy(ctx) {
+  if (ctx.running && ctx.now() - ctx.cycleStartedAt > STUCK_CYCLE_MS) return false;
+  return !ctx.lastCycleFailed;
+}
+
+// Records when each condition opened, so its recovery can say how long it
+// lasted. The entry stays until the recovery is delivered.
+function trackOpenedAt(ctx, events) {
+  ctx.openedAt ??= {};
+  for (const event of events) {
+    const key = `${event.target}::${event.kind}`;
+    if (event.release) {
+      delete ctx.openedAt[key];
+    } else if (event.recovery) {
+      const openedAt = ctx.openedAt[key];
+      if (openedAt !== undefined) event.reason += ` (open for ${formatDuration(event.at - openedAt)})`;
+    } else if (event.kind !== 'restart' && event.kind !== 'summary') {
+      ctx.openedAt[key] ??= event.at;
+    }
   }
 }
 
@@ -98,16 +156,18 @@ async function runCycleBody(ctx) {
   ctx.lagOpen = lag.open;
   const events = [...lag.events];
   const statuses = [];
-  const observations = await Promise.all(config.statusUrls.map(async (url) => {
-    const result = await fetchStubStatus(url, {
-      timeoutMs: config.statusTimeoutMs,
-      fetchImpl: ctx.fetchImpl,
-    });
-    return { url, ...result };
-  }));
+  const fetchOptions = { timeoutMs: config.statusTimeoutMs, fetchImpl: ctx.fetchImpl };
+  const observations = await fetchAllStatus(config.statusUrls, fetchOptions, { ordered: config.requestStallEnabled });
 
-  for (const observation of observations) {
-    const decided = decideUrl(ctx.urlStates.get(observation.url), observation, config, at);
+  for (const observed of observations) {
+    const state = ctx.urlStates.get(observed.url);
+    const observation = await recheckDropped(
+      observed,
+      state.lastGood,
+      config.droppedConnectionsMin,
+      (url) => fetchStubStatus(url, fetchOptions),
+    );
+    const decided = decideUrl(state, observation, config, at);
     ctx.urlStates.set(observation.url, decided.state);
     statuses.push(decided.record);
     events.push(...decided.events);
@@ -118,16 +178,29 @@ async function runCycleBody(ctx) {
     const result = await fetchProbe(config.probeUrl, {
       timeoutMs: config.probeTimeoutMs,
       ranges: config.probeAcceptedStatuses,
-      fetchImpl: ctx.fetchImpl,
+      host: config.probeHost,
     });
     const decided = decideProbe(ctx.probeOpen, result, config.probeUrl, {
       hold: recoverAfter(config),
       clearStreak: ctx.probeClearStreak ?? 0,
+      confirm: alertAfter(config),
+      failStreak: ctx.probeFailStreak ?? 0,
+      host: config.probeHost,
     });
     ctx.probeOpen = decided.open;
     ctx.probeClearStreak = decided.clearStreak;
-    probe = { ok: result.ok, status: result.status };
-    events.push(...decided.events);
+    ctx.probeFailStreak = decided.failStreak;
+    const slow = decideSlow(ctx.slow, result, config);
+    ctx.slow = slow.state;
+    const cert = decideCert(ctx.cert, result, config, at);
+    ctx.cert = cert.state;
+    probe = {
+      ok: result.ok,
+      status: result.status,
+      durationMs: result.durationMs ?? null,
+      certExpiresAt: result.certExpiresAt == null ? null : new Date(result.certExpiresAt).toISOString(),
+    };
+    events.push(...decided.events, ...slow.events, ...cert.events);
   }
 
   let configTestOk = null;
@@ -150,8 +223,23 @@ async function runCycleBody(ctx) {
     events.push(...decided.events);
   }
 
+  if (ctx.summaryDue) {
+    ctx.summaryDue = false;
+    const history = await readHistoryFile(config.statusLogFile, ctx.historyFs?.readFile).catch(() => []);
+    events.push({
+      scope: 'monitor',
+      kind: 'summary',
+      target: 'nginx-monitor',
+      recovery: false,
+      release: false,
+      once: false,
+      reason: summarize(history, at),
+    });
+  }
+
   const merged = mergeRestarts(events);
   for (const event of merged) event.at ??= at;
+  trackOpenedAt(ctx, merged);
   ctx.undelivered ??= {};
   const ordered = orderDeliveries(merged, ctx.undelivered);
   const holdRecovery = new Set();
@@ -194,15 +282,17 @@ async function runCycleBody(ctx) {
     try {
       await sendSlack(
         config.slackWebhookUrl,
-        formatAlert(event, at),
+        formatAlert(event, at, config.monitorName),
         { timeoutMs: config.slackTimeoutMs, fetchImpl: ctx.fetchImpl },
       );
       ctx.sent = gated.sent;
+      if (event.recovery) delete ctx.openedAt[key];
       delete ctx.undelivered[queueKey(event)];
       sentCount += 1;
       console.log(`alert ${event.recovery ? 'recovered' : event.kind} ${event.target}`);
-    } catch {
-      console.error(`slack send failed for ${event.kind} ${event.target}`);
+    } catch (error) {
+      const cause = describeSlackError(error, config.slackTimeoutMs);
+      console.error(`slack send failed for ${event.kind} ${event.target}: ${cause}`);
       slackUnavailable = true;
       deferEvent(event, key);
     }
@@ -225,20 +315,34 @@ async function runCycleBody(ctx) {
 }
 
 function logStartup(config) {
+  for (const warning of config.warnings) console.warn(`config: ${warning}`);
+  console.log(`monitor name ${config.monitorName}`);
   console.log(`schedule ${config.cronSchedule} timezone ${config.cronTimezone}`);
   console.log(`status urls ${config.statusUrls.join(', ')}`);
   const probe = config.probeUrl ? 'on' : 'off';
   const nginxTest = config.nginxTestEnabled ? 'on' : 'off';
   const pid = config.nginxPidFile ? 'on' : 'off';
   const web = config.webEnabled && !config.runOnce ? 'on' : 'off';
+  const limit = (value) => (value > 0 ? value : 'off');
+  console.log([
+    `thresholds active ${limit(config.activeConnectionsThreshold)}`,
+    `waiting ${limit(config.waitingConnectionsThreshold)}`,
+    `reading ${limit(config.readingConnectionsThreshold)}`,
+    `writing ${limit(config.writingConnectionsThreshold)}`,
+    `dropped ${limit(config.droppedConnectionsMin)}`,
+    `rate max ${limit(config.requestRateMax)} min ${limit(config.requestRateMin)}`,
+    `stall ${config.requestStallEnabled ? limit(config.requestStallWindows) : 'off'}`,
+  ].join(' '));
   console.log(`probe ${probe} nginx-t ${nginxTest} pid ${pid} web ${web}`);
+  console.log(`probe slow ${limit(config.probeSlowMs)} cert days ${limit(config.certWarnDays)} summary ${config.summarySchedule ?? 'off'}`);
 }
 
-async function listenStatusServer(config) {
+async function listenStatusServer(config, ctx) {
   const server = createStatusServer({
     host: config.host,
     token: config.statusToken,
     readHistory: () => readHistoryFile(config.statusLogFile),
+    isHealthy: () => isHealthy(ctx),
   });
   await new Promise((resolve, reject) => {
     const onError = (error) => reject(error);
@@ -272,6 +376,7 @@ export async function stop(state = {}) {
   const timeoutMs = state.timeoutMs ?? SHUTDOWN_WAIT_MS;
   state.stopping = true;
   state.task?.stop?.();
+  state.summaryTask?.stop?.();
   const { ctx } = state;
   if (ctx && ctx.running) {
     const startWait = Date.now();
@@ -313,6 +418,18 @@ export function registerSignalHandlers(state, {
   };
 }
 
+async function restoreContext(ctx) {
+  try {
+    const history = await readHistoryFile(ctx.config.statusLogFile);
+    const restored = restoreState(history, ctx.config, ctx.now());
+    if (!restored) return;
+    Object.assign(ctx, restored);
+    console.log(`restored state with ${openConditions(ctx).length} open condition(s)`);
+  } catch {
+    console.error('status history is unreadable; starting without earlier state');
+  }
+}
+
 export async function start(env = process.env, signalOptions = {}) {
   let config;
   try {
@@ -323,12 +440,14 @@ export async function start(env = process.env, signalOptions = {}) {
   }
 
   logStartup(config);
+  const ctx = createContext(config);
+  // RUN_ONCE is a smoke test, so it reports what it sees without earlier state.
+  if (!config.runOnce) await restoreContext(ctx);
   let server = null;
   if (!config.runOnce && config.webEnabled) {
-    server = await listenStatusServer(config);
+    server = await listenStatusServer(config, ctx);
   }
 
-  const ctx = createContext(config);
   const state = { server, task: null, ctx };
   const unregister = registerSignalHandlers(state, signalOptions);
   try {
@@ -339,6 +458,13 @@ export async function start(env = process.env, signalOptions = {}) {
   }
   if (config.runOnce) process.exit(0);
   if (state.stopping) return { ...state, unregister };
+
+  // The next cycle sends the summary, so it shares the queue and the retry.
+  if (config.summarySchedule) {
+    state.summaryTask = cron.schedule(config.summarySchedule, () => {
+      ctx.summaryDue = true;
+    }, { timezone: config.cronTimezone });
+  }
 
   // Overlap is handled by runCycle, which counts the tick as skipped for the
   // lag alert. node-cron's noOverlap would drop that tick uncounted if the
@@ -360,7 +486,8 @@ function invokedDirectly() {
 }
 
 if (invokedDirectly()) {
-  dotenv.config();
+  // dotenv 18 reads DOTENV_OVERRIDE from the environment unless this is set.
+  dotenv.config({ quiet: true, override: false });
   start().catch((error) => {
     console.error(error.message);
     process.exit(1);

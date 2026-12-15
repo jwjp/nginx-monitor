@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import http from 'node:http';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -120,6 +120,40 @@ test('a signal during the first cycle waits for it and does not schedule cron', 
     assert.equal(state.task, null);
     assert.equal(state.stopping, true);
     assert.equal(exited, 1);
+    state.unregister();
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('start serves health, survives an unreadable history file, and stops both schedules', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'nginx-monitor-start-'));
+  const historyFile = path.join(dir, 'status-history.json');
+  await writeFile(historyFile, '{not json');
+  const server = http.createServer((req, res) => {
+    res.end('Active connections: 1\nserver accepts handled requests\n 1 1 1\nReading: 0 Writing: 1 Waiting: 0\n');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const state = await start({
+      SLACK_WEBHOOK_URL: 'https://hooks.slack.com/services/T/B/X',
+      STATUS_URL: `http://127.0.0.1:${server.address().port}/nginx_status`,
+      STATUS_LOG_FILE: historyFile,
+      SUMMARY_SCHEDULE: '0 9 * * *',
+      PORT: '0',
+    }, { processObj: new EventEmitter(), onExit: () => {} });
+    const base = `http://127.0.0.1:${state.server.address().port}`;
+    assert.deepEqual(await (await fetch(`${base}/healthz`)).json(), { ok: true });
+    const history = await (await fetch(`${base}/status`)).json();
+    assert.equal(history.length, 1);
+    assert.equal(history[0].statuses[0].state, 'ok');
+
+    await stop(state);
+    assert.equal(state.server.listening, false);
+    assert.equal(state.task.getStatus(), 'stopped');
+    assert.equal(state.summaryTask.getStatus(), 'stopped');
     state.unregister();
   } finally {
     server.closeAllConnections();

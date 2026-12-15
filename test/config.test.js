@@ -1,3 +1,8 @@
+import { spawnSync } from 'node:child_process';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { hostname, tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ConfigError, loadConfig, ownRequestCounts, validateFetchUrl } from '../src/config.js';
@@ -137,4 +142,64 @@ test('a zero or overflowing timeout uses the default', () => {
   assert.equal(config.statusTimeoutMs, 5000);
   assert.equal(config.probeTimeoutMs, 5000);
   assert.equal(config.slackTimeoutMs, 2500);
+});
+
+test('warns by name about a replaced value and never repeats the value', () => {
+  const config = loadConfig(env({
+    ACTIVE_CONNECTIONS_THRESHOLD: '2,800',
+    RECOVER_AFTER_SAMPLES: '0',
+    NGINX_TEST_ENABLED: 'ture',
+    WEB_ENABLED: 'off',
+    WAITING_CONNECTIONS_THRESHOLD: '',
+  }));
+  assert.equal(config.activeConnectionsThreshold, 0);
+  assert.deepEqual(config.warnings.sort(), [
+    'ACTIVE_CONNECTIONS_THRESHOLD is not a valid value; using 0',
+    'NGINX_TEST_ENABLED is not a valid value; using false',
+    'RECOVER_AFTER_SAMPLES is not a valid value; using 3',
+  ]);
+  assert.deepEqual(loadConfig(env()).warnings, []);
+});
+
+test('MONITOR_NAME defaults to the host name', () => {
+  assert.equal(loadConfig(env()).monitorName, hostname());
+  assert.equal(loadConfig(env({ MONITOR_NAME: ' web-1 ' })).monitorName, 'web-1');
+});
+
+test('validates PROBE_HOST and SUMMARY_SCHEDULE and warns about checks that cannot fire', () => {
+  assert.throws(() => loadConfig(env({ PROBE_HOST: 'a\r\nb' })), ConfigError);
+  assert.throws(() => loadConfig(env({ PROBE_HOST: 'http://a/' })), ConfigError);
+  assert.throws(() => loadConfig(env({ SUMMARY_SCHEDULE: '0 9 * *' })), ConfigError);
+  const config = loadConfig(env({
+    PROBE_URL: 'http://127.0.0.1/',
+    PROBE_HOST: 'www.example.test:8443',
+    SUMMARY_SCHEDULE: '0 9 * * *',
+    PROBE_SLOW_MS: '5000',
+    CERT_WARN_DAYS: '14',
+  }));
+  assert.equal(config.probeHost, 'www.example.test:8443');
+  assert.equal(config.summarySchedule, '0 9 * * *');
+  assert.equal(config.warnings.length, 2);
+  assert.equal(loadConfig(env()).summarySchedule, null);
+});
+
+test('.env never replaces a variable that is already set', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'nginx-monitor-env-'));
+  try {
+    await writeFile(path.join(dir, '.env'), 'CRON_SCHEDULE=from-file\n');
+    const result = spawnSync(process.execPath, [fileURLToPath(new URL('../nginx-monitor.js', import.meta.url))], {
+      cwd: dir,
+      env: {
+        ...process.env,
+        DOTENV_OVERRIDE: 'true',
+        SLACK_WEBHOOK_URL: WEBHOOK,
+        CRON_SCHEDULE: 'from-environment',
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /CRON_SCHEDULE is invalid: from-environment/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

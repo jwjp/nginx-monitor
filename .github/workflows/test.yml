@@ -2,17 +2,46 @@ name: test
 
 on:
   push:
+    branches: [main]
   pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
       - run: npm test
       - run: npm run check
+
+  nginx:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Start NGINX with the example stub_status location
+        run: >
+          docker run -d --name nginx --network host
+          -v "$PWD/integration/nginx.conf:/etc/nginx/nginx.conf:ro"
+          -v "$PWD/examples/nginx-stub-status.conf:/etc/nginx/conf.d/default.conf:ro"
+          nginx:stable-alpine
+      - run: node integration/nginx.mjs
+        env:
+          NGINX_CONTAINER: nginx
+      - if: failure()
+        run: docker logs nginx

@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  decideCert,
   decideLag,
   decidePid,
   decideProbe,
+  decideSlow,
   decideUrl,
+  formatDuration,
+  initialCondition,
   initialPidState,
   initialUrlState,
   mergeRestarts,
@@ -241,7 +245,7 @@ test('a probe recovery waits for the hold', () => {
 });
 
 test('a pid change is folded into the counter restart of the same cycle', () => {
-  const urlRestart = { scope: 'url', kind: 'restart', target: URL, reason: 'counters moved backward' };
+  const urlRestart = { scope: 'url', url: URL, kind: 'restart', target: URL, reason: 'counters moved backward' };
   const pidRestart = { scope: 'pid', kind: 'restart', target: 'nginx-pid', reason: 'master pid changed from 1 to 2' };
   const merged = mergeRestarts([urlRestart, pidRestart]);
   assert.equal(merged.length, 1);
@@ -325,4 +329,110 @@ test('lag alerts once the skipped count reaches the minimum and recovers at zero
   const recovered = decideLag(true, 0, 1);
   assert.equal(recovered.open, false);
   assert.equal(recovered.events[0].recovery, true);
+});
+
+test('down and a bad page share the confirmation streak', () => {
+  const cfg = config({ alertAfterSamples: 3 });
+  let state = initialUrlState();
+  const seen = [];
+  for (const type of ['down', 'bad_status_page', 'down']) {
+    const decided = decideUrl(state, { type, url: URL }, cfg, 0);
+    state = decided.state;
+    seen.push(kinds(decided.events));
+    assert.equal(decided.record.state, type);
+  }
+  assert.deepEqual(seen, [[], [], ['down']]);
+  const switched = decideUrl(state, { type: 'bad_status_page', url: URL }, cfg, 0);
+  assert.deepEqual(kinds(switched.events), ['bad_status_page']);
+});
+
+test('a gauge waits for consecutive samples and a failed fetch ends the streak', () => {
+  const cfg = config({ alertAfterSamples: 2, activeConnectionsThreshold: 10 });
+  let state = initialUrlState();
+  const step = (observation) => {
+    const decided = decideUrl(state, { url: URL, ...observation }, cfg, 0);
+    state = decided.state;
+    return kinds(decided.events);
+  };
+  const high = { type: 'ok', sample: sample({ active: 12 }) };
+  assert.deepEqual(step(high), []);
+  assert.deepEqual(step({ type: 'down' }), []);
+  assert.deepEqual(step(high), []);
+  assert.deepEqual(step(high), ['active']);
+});
+
+test('dropped alerts on the first interval whatever the confirmation count is', () => {
+  const cfg = config({ alertAfterSamples: 5 });
+  const { state } = decideUrl(initialUrlState(), { type: 'ok', url: URL, sample: sample() }, cfg, 0);
+  const next = decideUrl(state, { type: 'ok', url: URL, sample: sample({ accepts: 103 }) }, cfg, 60_000);
+  assert.deepEqual(kinds(next.events), ['dropped']);
+});
+
+test('a probe waits for the confirmation count', () => {
+  const failed = { ok: false, status: 502 };
+  const first = decideProbe(false, failed, 'http://127.0.0.1/', { confirm: 2 });
+  assert.deepEqual([first.open, first.events.length], [false, 0]);
+  const second = decideProbe(false, failed, 'http://127.0.0.1/', { confirm: 2, failStreak: first.failStreak });
+  assert.deepEqual([second.open, second.events.length], [true, 1]);
+});
+
+test('restarts on one origin merge and another origin stays separate', () => {
+  const restart = (url) => ({ scope: 'url', kind: 'restart', url, target: url, reason: 'counters moved backward' });
+  const merged = mergeRestarts([
+    restart('http://127.0.0.1/a'),
+    restart('http://127.0.0.1/b'),
+    restart('http://127.0.0.1:81/a'),
+  ]);
+  assert.deepEqual(merged.map((event) => [event.url, event.reason]), [
+    ['http://127.0.0.1/a', 'counters moved backward; also seen at /b'],
+    ['http://127.0.0.1:81/a', 'counters moved backward'],
+  ]);
+});
+
+test('formats how long a condition was open', () => {
+  assert.deepEqual([0, 12, 125, 1500].map((minutes) => formatDuration(minutes * 60_000)), ['under 1m', '12m', '2h 5m', '1d 1h']);
+});
+
+test('request rates alert above the maximum and below the minimum', () => {
+  const cfg = config({ requestRateMax: 10, requestRateMin: 1 });
+  let state = initialUrlState();
+  let requests = 100;
+  let at = 0;
+  const step = (added) => {
+    requests += added;
+    at += 60_000;
+    const decided = decideUrl(state, { type: 'ok', url: URL, sample: sample({ requests }) }, cfg, at);
+    state = decided.state;
+    return decided.events.map((event) => `${event.kind}${event.recovery ? ' recovered' : ''}`);
+  };
+  assert.deepEqual(step(0), []);
+  assert.deepEqual(step(600), ['rate_high']);
+  assert.deepEqual(step(30), ['rate_high recovered', 'rate_low']);
+  assert.deepEqual(step(60), ['rate_low recovered']);
+
+  const off = decideUrl(state, { type: 'ok', url: URL, sample: sample({ requests }) }, config(), at + 60_000);
+  assert.deepEqual(off.events, []);
+});
+
+test('a slow probe alerts, and a probe without a response leaves the condition open', () => {
+  const cfg = { probeUrl: 'http://127.0.0.1/health?key=x', probeSlowMs: 500 };
+  const slow = decideSlow(initialCondition(), { status: 200, durationMs: 500 }, cfg);
+  assert.equal(slow.events[0].reason, 'probe took 500 ms, limit 500 ms');
+  assert.equal(slow.events[0].target, 'http://127.0.0.1/health');
+  const failed = decideSlow(slow.state, { status: null }, cfg);
+  assert.deepEqual([failed.state.open, failed.events], [true, []]);
+  const fast = decideSlow(failed.state, { status: 200, durationMs: 20 }, cfg);
+  assert.deepEqual([fast.state.open, fast.events[0].recovery], [false, true]);
+  assert.deepEqual(decideSlow(initialCondition(), { status: 200, durationMs: 9000 }, { ...cfg, probeSlowMs: 0 }).events, []);
+});
+
+test('a certificate close to its expiry alerts and repeats daily', () => {
+  const cfg = { probeUrl: 'https://127.0.0.1/', certWarnDays: 14 };
+  const day = 86_400_000;
+  const near = decideCert(initialCondition(), { certExpiresAt: 9.5 * day }, cfg, 0);
+  assert.equal(near.events[0].reason, 'certificate expires in 9 day(s), on 1970-01-10');
+  assert.equal(near.events[0].repeatMs, day);
+  const renewed = decideCert(near.state, { certExpiresAt: 90 * day }, cfg, 0);
+  assert.equal(renewed.events[0].recovery, true);
+  assert.deepEqual(decideCert(initialCondition(), { certExpiresAt: null }, cfg, 0).events, []);
 });
