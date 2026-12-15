@@ -92,7 +92,7 @@ Reading: 6 Writing: 179 Waiting: 106
 
 누적 카운터 중 하나라도 뒤로 가거나, 새 accepts가 이전 값보다 작으면 NGINX가 재시작되었거나 카운터가 초기화된 것입니다. `restart`를 내고, 새 샘플을 기준점으로 저장하고, 그 점프를 버려진 연결로 계산하지 않습니다.
 
-`dropped = delta(accepts) - delta(handled)`입니다. 최소값이 0보다 크고 `dropped >= DROPPED_CONNECTIONS_MIN`이면 `dropped`를 알립니다.
+`dropped = delta(accepts) - delta(handled)`입니다. 최소값이 0보다 크고 `dropped >= DROPPED_CONNECTIONS_MIN`이면 `dropped`를 알립니다. NGINX는 accepts와 handled를 차례로 갱신하므로, 바쁜 서버에서는 잠시 뒤에 사라지는 차이가 보입니다. 샘플이 최소값에 닿으면 페이지를 최대 두 번 다시 가져와 가장 최근의 정상 샘플을 씁니다. 그때도 남아 있는 차이만 셉니다.
 
 임계값이 0보다 크고 `active >= threshold`이면 `active`를 알립니다. `waiting`, `reading`, `writing`도 같은 방식입니다. 임계값 0은 그 알림을 끕니다. 첫 정상 샘플도 이 게이지 알림을 낼 수 있습니다.
 
@@ -211,6 +211,7 @@ pm2-monitor의 인가 동작을 따릅니다. 여기서 다시 구현합니다. 
 - 요청률이 최대값 이상과 최소값 미만에서 알리고, 0이 끄는지.
 - 프로브가 `PROBE_HOST`를 보내고, 그 이름으로 인증서를 검증하고, 만료 시각을 알려주는지. 응답이 없는 동안 `slow`가 열린 채로 있는지, `cert`가 하루에 한 번 반복되는지.
 - 때가 된 요약이 한 번 전송되고, 전송 실패 뒤에도 살아남고, 최근 24시간만 세는지.
+- 다시 확인했을 때 사라지는 accepts와 handled의 차이는 알리지 않고, 남아 있는 차이는 알리는지.
 
 `hooks.slack.com`을 호출하는 테스트는 넣지 않습니다.
 

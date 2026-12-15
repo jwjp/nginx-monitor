@@ -30,7 +30,7 @@ On each scheduled cycle the runtime:
 
 - Fetches `stub_status`. A failed fetch, a redirect, a non-200 response, a timeout, or an oversized body raises a down alert. The alert names the cause, such as `HTTP 403`, `ECONNREFUSED`, or a timeout. A 200 body that is not `stub_status` raises a bad-page alert. The next good sample raises a recovery alert for that condition.
 - Compares counters with the previous good sample. Counters that move backward mean NGINX restarted. That sample becomes the new baseline, and the cycle reports the restart.
-- Alerts when accepted connections in the interval exceed handled connections by `DROPPED_CONNECTIONS_MIN`.
+- Alerts when accepted connections in the interval exceed handled connections by `DROPPED_CONNECTIONS_MIN`. It reads the page again first, because a busy NGINX briefly counts a connection as accepted before it counts it as handled.
 - Alerts when active, waiting, reading, or writing connections cross an operator threshold. All four default to off. The useful number depends on `worker_processes` and `worker_connections`.
 - Optionally requests one probe URL and alerts on a redirect, a transport error, or a status outside the accepted set. A redirect fails even when its status is inside the default `200-399`.
 - Optionally alerts when that probe is slow, or when its certificate is close to expiry. The certificate alert repeats at most once a day.
