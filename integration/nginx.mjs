@@ -46,15 +46,22 @@ async function waitForStatus() {
 }
 
 // NGINX closes idle connections to make room, so each one holds half a request.
+// In a single burst it can keep recycling connections it has not read yet and
+// drop none. Later rounds meet connections that are already held.
 // They are opened inside the container, because a published port can go through
 // a proxy that hides the limit.
-function exhaustConnections() {
-  return docker('exec', container, 'sh', '-c', `
-    for i in $(seq 60); do
-      (printf 'GET / HTTP/1.1\\r\\n'; sleep 2) | nc 127.0.0.1 80 >/dev/null 2>&1 &
+async function exhaustConnections() {
+  await docker('exec', container, 'sh', '-c', `
+    for round in 1 2 3; do
+      for i in $(seq 20); do
+        (printf 'GET / HTTP/1.1\\r\\n'; sleep 5) | nc 127.0.0.1 80 >/dev/null 2>&1 &
+      done
+      sleep 1
     done
     wait
   `);
+  const [, accepts, handled] = /^ *(\d+) (\d+) \d+ *$/m.exec(await (await fetch(statusUrl)).text());
+  assert.ok(Number(accepts) > Number(handled), 'the load made NGINX drop connections');
 }
 
 try {
