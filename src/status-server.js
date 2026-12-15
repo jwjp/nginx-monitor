@@ -40,18 +40,13 @@ export function createStatusServer({ host, token, readHistory, isHealthy = () =>
       return;
     }
 
-    if (req.method !== 'GET') {
-      sendJson(res, 404, { error: 'not_found' });
-      return;
-    }
-
-    if (url.pathname === '/healthz') {
+    if (req.method === 'GET' && url.pathname === '/healthz') {
       const ok = isHealthy();
       sendJson(res, ok ? 200 : 503, { ok });
       return;
     }
 
-    if (url.pathname !== '/status') {
+    if (req.method !== 'GET' || url.pathname !== '/status') {
       sendJson(res, 404, { error: 'not_found' });
       return;
     }

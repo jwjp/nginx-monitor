@@ -262,7 +262,6 @@ export function loadConfig(env) {
   }
 
   const ownRequestsByUrl = ownRequestCounts(statusUrls, probeUrl);
-  const nginxPidRaw = readString(env, 'NGINX_PID_FILE', '');
   const host = normalizeHost(readString(env, 'HOST', DEFAULTS.host));
 
   return {
@@ -270,7 +269,6 @@ export function loadConfig(env) {
     monitorName: readString(env, 'MONITOR_NAME', hostname()),
     slackWebhookUrl,
     statusUrls,
-    allowRemoteStatus,
     statusTimeoutMs: readTimeout(env, 'STATUS_TIMEOUT_MS', DEFAULTS.statusTimeoutMs, warnings),
     cronSchedule,
     cronTimezone,
@@ -293,11 +291,10 @@ export function loadConfig(env) {
     requestRateMax: readNumber(env, 'REQUEST_RATE_MAX', DEFAULTS.requestRateMax, warnings),
     requestRateMin: readNumber(env, 'REQUEST_RATE_MIN', DEFAULTS.requestRateMin, warnings),
     summarySchedule,
-    allowRemoteProbe,
     probeAcceptedStatuses,
     nginxTestEnabled: readBoolean(env, 'NGINX_TEST_ENABLED', DEFAULTS.nginxTestEnabled, warnings),
     nginxBin: readString(env, 'NGINX_BIN', DEFAULTS.nginxBin),
-    nginxPidFile: nginxPidRaw === '' ? null : nginxPidRaw,
+    nginxPidFile: readString(env, 'NGINX_PID_FILE', null),
     throttleDurationMs: readNumber(env, 'THROTTLE_DURATION_MS', DEFAULTS.throttleDurationMs, warnings),
     slackTimeoutMs: readTimeout(env, 'SLACK_TIMEOUT_MS', DEFAULTS.slackTimeoutMs, warnings),
     runOnce: readBoolean(env, 'RUN_ONCE', DEFAULTS.runOnce, warnings),

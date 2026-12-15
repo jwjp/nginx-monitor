@@ -55,7 +55,7 @@ function requestHeaders(url, { signal, host, ca }) {
   }
   return new Promise((resolve, reject) => {
     const request = (secure ? https : http).request(target, options, (response) => {
-      const validTo = secure ? Date.parse(response.socket.getPeerCertificate().valid_to) : NaN;
+      const validTo = secure ? Date.parse(response.socket.getPeerCertificate()?.valid_to) : NaN;
       response.on('error', () => {});
       response.destroy();
       resolve({ status: response.statusCode, certExpiresAt: Number.isNaN(validTo) ? null : validTo });

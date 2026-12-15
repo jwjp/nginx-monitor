@@ -17,22 +17,6 @@ export async function readHistoryFile(file, readFileImpl = readFile) {
   }
 }
 
-async function replaceFile(tmp, dest, fs) {
-  try {
-    await fs.rename(tmp, dest);
-  } catch (error) {
-    // Windows rename cannot replace an existing file. Linux is the supported host.
-    if (error.code === 'EEXIST' || error.code === 'EPERM') {
-      await fs.unlink(dest).catch((unlinkError) => {
-        if (unlinkError.code !== 'ENOENT') throw unlinkError;
-      });
-      await fs.rename(tmp, dest);
-      return;
-    }
-    throw error;
-  }
-}
-
 export async function writeHistory(file, snapshot, maxHistory, fs = {
   readFile,
   writeFile,
@@ -45,7 +29,6 @@ export async function writeHistory(file, snapshot, maxHistory, fs = {
   } catch (error) {
     if (error.name !== 'SyntaxError') throw error;
     console.error('status history is unreadable');
-    history = [];
   }
 
   const next = withSnapshot(history, snapshot, maxHistory);
@@ -56,7 +39,7 @@ export async function writeHistory(file, snapshot, maxHistory, fs = {
   try {
     // The whole file is rewritten every cycle, so it is stored without indentation.
     await fs.writeFile(tmp, `${JSON.stringify(next)}\n`);
-    await replaceFile(tmp, file, fs);
+    await fs.rename(tmp, file);
   } catch (error) {
     await fs.unlink(tmp).catch(() => {});
     throw error;
