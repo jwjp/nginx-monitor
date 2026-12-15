@@ -1,3 +1,5 @@
+import { describeFetchError } from './net.js';
+
 export function parseAcceptedStatuses(value) {
   const parts = String(value).split(',').map((part) => part.trim()).filter(Boolean);
   if (parts.length === 0) {
@@ -29,17 +31,6 @@ export function statusAccepted(status, ranges) {
   return ranges.some(([start, end]) => status >= start && status <= end);
 }
 
-export function stripUserinfo(value) {
-  try {
-    const url = new URL(value);
-    url.username = '';
-    url.password = '';
-    return url.href;
-  } catch {
-    return value;
-  }
-}
-
 async function fetchWithTimeout(url, timeoutMs, fetchImpl) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -66,7 +57,7 @@ export async function fetchProbe(url, { timeoutMs, ranges, fetchImpl = globalThi
       return { ok: false, status };
     }
     return { ok: true, status };
-  } catch {
-    return { ok: false, status: null };
+  } catch (error) {
+    return { ok: false, status: null, error: describeFetchError(error, timeoutMs) };
   }
 }

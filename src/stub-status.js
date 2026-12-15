@@ -1,3 +1,5 @@
+import { describeFetchError } from './net.js';
+
 export const BODY_CAP = 64 * 1024;
 
 const ACTIVE_LINE = /^Active connections: ?(\d+)$/;
@@ -118,19 +120,16 @@ export async function fetchStubStatus(url, { timeoutMs, fetchImpl = globalThis.f
       redirect: 'manual',
       signal: controller.signal,
     });
-    if (response.status >= 300 && response.status < 400) {
-      await response.body?.cancel();
-      return { type: 'down' };
-    }
     if (response.status !== 200) {
       await response.body?.cancel();
-      return { type: 'down' };
+      const redirect = response.status >= 300 && response.status < 400;
+      return { type: 'down', reason: `${redirect ? 'redirect' : 'HTTP'} ${response.status}` };
     }
     const body = await readCapped(response, BODY_CAP);
-    if (body.oversize) return { type: 'down' };
+    if (body.oversize) return { type: 'down', reason: 'body over 64 KiB' };
     return classify(body.text);
-  } catch {
-    return { type: 'down' };
+  } catch (error) {
+    return { type: 'down', reason: describeFetchError(error, timeoutMs) };
   } finally {
     clearTimeout(timer);
   }

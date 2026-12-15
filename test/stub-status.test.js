@@ -123,24 +123,26 @@ test('fetch classifies a live page, a redirect, a non-200, an oversized body, an
     assert.equal(ok.sample.active, 291);
 
     const redirect = await fetchStubStatus(server.url.replace('/nginx_status', '/redirect'), { timeoutMs: 1000 });
-    assert.deepEqual(redirect, { type: 'down' });
+    assert.deepEqual(redirect, { type: 'down', reason: 'redirect 302' });
 
     const missing = await fetchStubStatus(server.url.replace('/nginx_status', '/missing'), { timeoutMs: 1000 });
-    assert.deepEqual(missing, { type: 'down' });
+    assert.deepEqual(missing, { type: 'down', reason: 'HTTP 503' });
 
     const big = await fetchStubStatus(server.url.replace('/nginx_status', '/big'), { timeoutMs: 1000 });
-    assert.deepEqual(big, { type: 'down' });
+    assert.deepEqual(big, { type: 'down', reason: 'body over 64 KiB' });
 
     const html = await fetchStubStatus(server.url.replace('/nginx_status', '/html'), { timeoutMs: 1000 });
     assert.deepEqual(html, { type: 'bad_status_page' });
 
     const before = hits;
     const hung = await fetchStubStatus(server.url.replace('/nginx_status', '/hang'), { timeoutMs: 50 });
-    assert.deepEqual(hung, { type: 'down' });
+    assert.deepEqual(hung, { type: 'down', reason: 'timeout after 50 ms' });
     assert.equal(hits, before + 1);
   } finally {
     await server.close();
   }
+  const refused = await fetchStubStatus(server.url, { timeoutMs: 1000 });
+  assert.deepEqual(refused, { type: 'down', reason: 'ECONNREFUSED' });
 });
 
 test('parses repeated spaces and tabs inside a line', () => {

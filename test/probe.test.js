@@ -1,6 +1,8 @@
 import http from 'node:http';
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { decideProbe } from '../src/decide.js';
+import { displayUrl } from '../src/net.js';
 import { fetchProbe, parseAcceptedStatuses, statusAccepted } from '../src/probe.js';
 
 test('matches an inclusive range and a comma-separated list', () => {
@@ -41,4 +43,12 @@ test('a redirect is a probe failure even when the status is in the accepted rang
     server.closeAllConnections?.();
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+test('a probe label drops userinfo, the query, and the fragment', () => {
+  const label = displayUrl('http://user:pw@127.0.0.1/health?token=secret#x');
+  assert.equal(label, 'http://127.0.0.1/health');
+  const { events } = decideProbe(false, { ok: false, status: null, error: 'ECONNREFUSED' }, 'http://127.0.0.1/health?token=secret');
+  assert.equal(events[0].target, 'http://127.0.0.1/health');
+  assert.equal(events[0].reason, 'ECONNREFUSED http://127.0.0.1/health');
 });

@@ -28,7 +28,7 @@ pm2-monitor's default schedule is weekday business hours in `America/New_York`. 
 
 On each scheduled cycle the runtime:
 
-- Fetches `stub_status`. A failed fetch, a redirect, a non-200 response, a timeout, or an oversized body raises a down alert. A 200 body that is not `stub_status` raises a bad-page alert. The next good sample raises a recovery alert for that condition.
+- Fetches `stub_status`. A failed fetch, a redirect, a non-200 response, a timeout, or an oversized body raises a down alert. The alert names the cause, such as `HTTP 403`, `ECONNREFUSED`, or a timeout. A 200 body that is not `stub_status` raises a bad-page alert. The next good sample raises a recovery alert for that condition.
 - Compares counters with the previous good sample. Counters that move backward mean NGINX restarted. That sample becomes the new baseline, and the cycle reports the restart.
 - Alerts when accepted connections in the interval exceed handled connections by `DROPPED_CONNECTIONS_MIN`.
 - Alerts when active, waiting, reading, or writing connections cross an operator threshold. All four default to off. The useful number depends on `worker_processes` and `worker_connections`.
@@ -96,6 +96,10 @@ The configuration contract is [.env.example](.env.example). Keep real values in 
 SLACK_WEBHOOK_URL=https://hooks.slack.com/services/YOUR/WEBHOOK/URL
 ```
 
+Every message starts with `[nginx]` and `MONITOR_NAME`, so several hosts can share one channel. The default is the host name.
+
+A value the monitor cannot use, such as `ACTIVE_CONNECTIONS_THRESHOLD=2,800`, falls back to the default. The startup log warns about it by name and lists the thresholds in effect.
+
 Connection limits come from the NGINX configuration. With 4 workers and `worker_connections 1024`, capacity is 4096 connections. A starting active-connection warning is about 70 percent of that capacity:
 
 ```env
@@ -119,6 +123,7 @@ CRON_TIMEZONE=America/New_York
 | Variable | Default | Description |
 | --- | --- | --- |
 | `SLACK_WEBHOOK_URL` | required | Slack Incoming Webhook URL. |
+| `MONITOR_NAME` | host name | Name shown in every Slack message. |
 | `STATUS_URL` | `http://127.0.0.1/nginx_status` | `stub_status` URL. |
 | `STATUS_URLS` | empty | Extra comma-separated `stub_status` URLs. |
 | `ALLOW_REMOTE_STATUS` | `false` | Allow a status URL that is not loopback. |
@@ -199,6 +204,7 @@ On a host that already uses PM2, an optional ecosystem file may supervise the sa
 - Keep the Slack webhook out of git, logs, and Slack message text.
 - Serve `stub_status` on localhost only. The monitor refuses a non-loopback status or probe URL unless the matching allow flag is set.
 - Status fetches and probes do not follow redirects.
+- Slack, logs, and the history file show the probe URL without its query. A status URL is shown in full, so do not put a secret in it.
 - The history file stores counts, deltas, probe status codes, check booleans, the master pid when known, skipped cycles, the queued Slack count, and open conditions as target and kind. It does not store request URIs, client addresses, command output, alert text, or the webhook.
 - The monitor never reloads or restarts NGINX.
 - Run the process as an unprivileged user that can read the status page.
