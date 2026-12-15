@@ -28,7 +28,7 @@ These were considered and rejected. Do not reopen them without the maintainer as
 - A web dashboard, a user account system, or a plugin system.
 - The pm2-monitor default schedule of weekday business hours in `America/New_York`. The default here is `* * * * *` in `UTC`.
 - Windows service support. HTTP checks can run wherever Node runs. Document Linux as the supported operating system. Do not add a Windows service wrapper.
-- Copying axios in from pm2-monitor. Use the global `fetch` in Node 22.
+- Copying axios in from pm2-monitor. Use the global `fetch` in Node 22. The probe is the exception and uses `node:http` and `node:https`, because `fetch` cannot set the `Host` header or show the certificate.
 
 ## Runtime layout
 
@@ -45,6 +45,7 @@ src/nginx-cmd.js          # optional nginx -t and pid-file read
 src/slack.js              # webhook payload and throttle
 src/history.js            # status snapshot file
 src/restore.js            # state rebuilt from the history file at startup
+src/summary.js            # text of the scheduled summary
 src/status-server.js      # GET /healthz and GET /status
 test/*.test.js            # node:test, no live NGINX and no live Slack
 examples/nginx-stub-status.conf
@@ -101,11 +102,19 @@ At startup, restore from snapshots at most one hour old: the newest good counts 
 
 `SKIPPED_CYCLES_MIN` defaults to 1. When a later cycle finds at least that many skipped cycles since the previous completed cycle, emit `lag` with target `nginx-monitor`. The next completed cycle that sees zero skips emits the recovery. `0` disables the alert. The skipped cycle itself does not send, because sending from it would stack another Slack timeout on the cycle that is still running.
 
+`REQUEST_RATE_MAX` and `REQUEST_RATE_MIN` default to 0, which disables them. The rate is the request delta divided by the elapsed seconds, with the monitor's own requests included. Alert `rate_high` when it is at or above the maximum and `rate_low` when it is below the minimum. A baseline or a restart sample has no rate.
+
 Track each status URL independently. `STATUS_URL` is required. `STATUS_URLS` adds more. Deduplicate by the URL as `new URL(value).href` sees it, so a default port, host case, or a missing path does not poll the same page twice. The normalized URL is the target label. A practical cap is 8 URLs. Fail validation above that.
 
 ## Probe, config test, and pid
 
-`PROBE_URL` empty means the probe is off. When set, `GET` it with `redirect: "manual"`, the probe timeout, and no stored response body. A redirect or a transport error is a probe failure. Compare the status with `PROBE_ACCEPTED_STATUSES`: a single code, a comma-separated list, or an inclusive range such as `200-399`. The Slack text includes the status code or the network error code, and the URL without userinfo, query, or fragment, because a query can carry a key. The same label is used in logs and the history file. It does not include the body.
+`PROBE_URL` empty means the probe is off. When set, `GET` it on a new connection without following redirects, with the probe timeout and no stored response body. A redirect or a transport error is a probe failure. Compare the status with `PROBE_ACCEPTED_STATUSES`: a single code, a comma-separated list, or an inclusive range such as `200-399`. The Slack text includes the status code or the network error code, and the URL without userinfo, query, or fragment, because a query can carry a key. The same label is used in logs and the history file. It does not include the body.
+
+`PROBE_HOST` sets the `Host` header and the TLS server name, so a loopback probe can reach one virtual host. It must be a host name with an optional port, and it never changes the address that the URL guard checked. Certificate verification stays on.
+
+`PROBE_SLOW_MS` defaults to 0, which disables it. Alert `slow` when the response headers took at least that long, connection and TLS included. A probe without a response neither alerts nor recovers `slow`.
+
+`CERT_WARN_DAYS` defaults to 0, which disables it. With an `https` probe, alert `cert` when the served certificate expires in fewer days. It repeats at most once a day. A probe that received no certificate leaves the condition as it is, and an expired certificate already fails the probe.
 
 `NGINX_TEST_ENABLED` defaults to false. When true, run `execFile(NGINX_BIN, ["-t"])` with an argument array and a timeout. Never use a shell string. Success is exit code 0. `nginx -t` writes "syntax is ok" to stderr on success. Ignore stderr on success. On failure, a Slack message may include stderr trimmed to 300 characters. The history file stores only `ok: false`.
 
@@ -131,13 +140,15 @@ Send one message per alert event. Use a short header prefixed with `[nginx]`, `M
 
 Throttle key is `${target}::${kind}`. While a condition remains true, skip a send when the same key was sent inside `THROTTLE_DURATION_MS`. A recovery for that target and kind deletes the key, so a later incident sends immediately. Recovery messages are not throttled away. `restart` is an event, not a condition that stays true, so every restart sends and is never throttled. A crash loop still sends at most one restart per target per cycle.
 
-`RECOVER_AFTER_SAMPLES` defaults to 3. A `stub_status` condition (`down`, `bad_status_page`, `dropped`, the four gauges, and `stall`) or the probe recovers only after that many consecutive samples in which it is false. A sample in which it is true again restarts the count, and while the condition stays open its repeats are throttled. Without this, a value that flaps around a threshold sends an incident and a recovery every cycle, because each recovery clears the throttle. A switch between `down` and `bad_status_page` is not a recovery and is not held. `config_test`, the pid-file alert, and `lag` recover on the first good sample. If a recovery post fails and the condition is reopened, the next false sample sends the recovery again without a new hold.
+`RECOVER_AFTER_SAMPLES` defaults to 3. A `stub_status` condition (`down`, `bad_status_page`, `dropped`, the four gauges, the two rates, and `stall`), the probe, `slow`, or `cert` recovers only after that many consecutive samples in which it is false. A sample in which it is true again restarts the count, and while the condition stays open its repeats are throttled. Without this, a value that flaps around a threshold sends an incident and a recovery every cycle, because each recovery clears the throttle. A switch between `down` and `bad_status_page` is not a recovery and is not held. `config_test`, the pid-file alert, and `lag` recover on the first good sample. If a recovery post fails and the condition is reopened, the next false sample sends the recovery again without a new hold.
 
-`ALERT_AFTER_SAMPLES` defaults to 1. `down`, `bad_status_page`, the four gauges, and the probe alert only after that many consecutive samples in which they are true. `down` and `bad_status_page` share one count. A failed fetch ends every gauge count. A condition that is already open does not wait again. `dropped`, `restart`, `stall`, `config_test`, the pid-file alert, and `lag` ignore this setting: the first two are events that do not repeat, and `stall` has its own window.
+`ALERT_AFTER_SAMPLES` defaults to 1. `down`, `bad_status_page`, the four gauges, the two rates, the probe, and `slow` alert only after that many consecutive samples in which they are true. `down` and `bad_status_page` share one count. A failed fetch ends every gauge and rate count. A condition that is already open does not wait again. `dropped`, `restart`, `stall`, `cert`, `config_test`, the pid-file alert, and `lag` ignore this setting: the first two are events that do not repeat, and `stall` has its own window.
 
 A recovery message ends with how long the condition was open, measured from the alerting sample to the recovering one.
 
-Kinds are `down`, `bad_status_page`, `dropped`, `active`, `waiting`, `reading`, `writing`, `stall`, `probe`, `config_test`, `restart`, and `lag`. Use a stable target label derived from the URL, not from response data. `lag` uses the fixed target `nginx-monitor`.
+Kinds are `down`, `bad_status_page`, `dropped`, `active`, `waiting`, `reading`, `writing`, `stall`, `rate_high`, `rate_low`, `probe`, `slow`, `cert`, `config_test`, `restart`, `lag`, and `summary`. Use a stable target label derived from the URL, not from response data. `lag` and `summary` use the fixed target `nginx-monitor`.
+
+`SUMMARY_SCHEDULE` is empty by default, which disables the summary. When set, it is a five-field cron expression in `CRON_TIMEZONE`. The schedule only marks a summary as due, and the next cycle sends it through the same queue as an alert, never throttled. It is built from the history file and covers the last 24 hours: samples, peak active connections, requests, drops, restarts, probe results, skipped cycles, and open conditions. A missing summary tells the operator that the monitor or its webhook is broken. `RUN_ONCE` ignores the schedule.
 
 Slack failure is logged with its HTTP status or network error code, never the webhook, and does not crash the cycle. The history snapshot still records the sample.
 
@@ -155,7 +166,7 @@ Match the pm2-monitor authorization behavior. Reimplement it here. Do not import
 - Other methods and paths answer 404.
 - Responses set `Cache-Control: no-store`.
 - Write history to a temporary file in the same directory, then rename it over `STATUS_LOG_FILE`. Remove the temporary file when the write or the rename fails. Store the JSON without indentation, because the whole file is rewritten every cycle. Keep at most `MAX_HISTORY` snapshots, newest first.
-- A history snapshot contains the timestamp, per-URL counts, the elapsed seconds since the previous good sample (`null` on the first baseline), deltas, probe outcome booleans and status codes, config-test and pid-check booleans, the master pid when known, the skipped-cycle count since the previous completed cycle, the number of Slack messages still queued, and the open conditions as `{ target, kind, since }` entries. It does not contain the webhook, the token, response bodies, stderr, alert reasons, request URIs, or client addresses.
+- A history snapshot contains the timestamp, per-URL counts, the elapsed seconds since the previous good sample (`null` on the first baseline), deltas, probe outcome booleans, status codes, durations, and certificate expiry times, config-test and pid-check booleans, the master pid when known, the skipped-cycle count since the previous completed cycle, the number of Slack messages still queued, and the open conditions as `{ target, kind, since }` entries. It does not contain the webhook, the token, response bodies, stderr, alert reasons, request URIs, or client addresses.
 
 ## Configuration parsing
 
@@ -164,7 +175,7 @@ Read `.env` through `dotenv` without overriding variables that are already set.
 - Strings are trimmed. An empty string uses the default.
 - Lists split on commas, then trim, then drop empty items.
 - Booleans accept `1`, `true`, `yes`, and `on`, case-insensitive. Anything else set in the environment is false. An unset variable uses the default.
-- Numbers must be finite and greater than or equal to 0. Decimals are accepted. Anything else uses the default, except a required URL. `PORT` must also be an integer no greater than 65535, or it uses the default. `STATUS_TIMEOUT_MS`, `PROBE_TIMEOUT_MS`, and `SLACK_TIMEOUT_MS` must also be greater than 0 and at most 2147483647, the `setTimeout` limit, or they use the default.
+- Numbers must be finite and greater than or equal to 0. Decimals are accepted. Anything else uses the default, except a required URL. `PORT` must also be an integer no greater than 65535, or it uses the default. `STATUS_TIMEOUT_MS`, `PROBE_TIMEOUT_MS`, and `SLACK_TIMEOUT_MS` must also be greater than 0 and at most 2147483647, the `setTimeout` limit, or they use the default. A `PROBE_SLOW_MS` that is not below the probe timeout, and `CERT_WARN_DAYS` without an `https` probe, add a startup warning.
 - A set value that is replaced by a default, and a boolean that is neither a true word nor `0`, `false`, `no`, or `off`, adds one startup warning with the variable name and the value used. The warning does not repeat the rejected value.
 - `CRON_SCHEDULE` has exactly five fields. node-cron also accepts a seconds field, which would poll NGINX more than once a minute, so a six-field expression fails validation. Validate the expression with `cron.validate` before starting.
 
@@ -197,6 +208,9 @@ Cover at least:
 - Restore: baseline, missed cycles, pid, and open conditions come back, disabled checks do not, and old or malformed snapshots are ignored.
 - `/healthz` fails for a stuck cycle and for a cycle that threw.
 - Restarts on one origin merge, and ordered fetches reach one origin one at a time.
+- Rates alert above the maximum and below the minimum, and 0 disables them.
+- The probe sends `PROBE_HOST`, verifies the certificate against it, and reports the expiry. `slow` stays open while the probe gets no response, and `cert` repeats daily.
+- A due summary is sent once, survives a failed post, and counts only the last 24 hours.
 
 Do not add a test that calls `hooks.slack.com`.
 

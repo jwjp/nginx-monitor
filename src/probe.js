@@ -1,3 +1,6 @@
+import http from 'node:http';
+import https from 'node:https';
+import { isIP } from 'node:net';
 import { describeFetchError } from './net.js';
 
 export function parseAcceptedStatuses(value) {
@@ -31,33 +34,53 @@ export function statusAccepted(status, ranges) {
   return ranges.some(([start, end]) => status >= start && status <= end);
 }
 
-async function fetchWithTimeout(url, timeoutMs, fetchImpl) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fetchImpl(url, {
-      method: 'GET',
-      redirect: 'manual',
-      signal: controller.signal,
-    });
-  } finally {
-    clearTimeout(timer);
+// fetch cannot set the Host header or show the certificate, so the probe uses
+// node:http. PROBE_HOST changes the name that is asked for, never the address.
+function requestHeaders(url, { signal, host, ca }) {
+  const target = new URL(url);
+  const secure = target.protocol === 'https:';
+  const options = {
+    method: 'GET',
+    // A new connection every time also measures the connect and TLS time, and a
+    // resumed TLS session would not show the certificate.
+    agent: false,
+    signal,
+    headers: { accept: '*/*', 'user-agent': 'nginx-monitor' },
+  };
+  if (host) options.headers.host = host;
+  if (secure) {
+    const name = host?.replace(/:\d+$/, '');
+    if (name && isIP(name) === 0) options.servername = name;
+    if (ca) options.ca = ca;
   }
+  return new Promise((resolve, reject) => {
+    const request = (secure ? https : http).request(target, options, (response) => {
+      const validTo = secure ? Date.parse(response.socket.getPeerCertificate().valid_to) : NaN;
+      response.on('error', () => {});
+      response.destroy();
+      resolve({ status: response.statusCode, certExpiresAt: Number.isNaN(validTo) ? null : validTo });
+    });
+    request.on('error', reject);
+    request.end();
+  });
 }
 
-export async function fetchProbe(url, { timeoutMs, ranges, fetchImpl = globalThis.fetch }) {
+export async function fetchProbe(url, { timeoutMs, ranges, host = null, ca }) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const startedAt = performance.now();
   try {
-    const response = await fetchWithTimeout(url, timeoutMs, fetchImpl);
-    const status = response.status;
-    await response.body?.cancel();
-    if (status >= 300 && status < 400) {
-      return { ok: false, status };
-    }
-    if (!statusAccepted(status, ranges)) {
-      return { ok: false, status };
-    }
-    return { ok: true, status };
+    const { status, certExpiresAt } = await requestHeaders(url, { signal: controller.signal, host, ca });
+    const redirect = status >= 300 && status < 400;
+    return {
+      ok: !redirect && statusAccepted(status, ranges),
+      status,
+      durationMs: Math.round(performance.now() - startedAt),
+      certExpiresAt,
+    };
   } catch (error) {
     return { ok: false, status: null, error: describeFetchError(error, timeoutMs) };
+  } finally {
+    clearTimeout(timer);
   }
 }

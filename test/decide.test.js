@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  decideCert,
   decideLag,
   decidePid,
   decideProbe,
+  decideSlow,
   decideUrl,
   formatDuration,
+  initialCondition,
   initialPidState,
   initialUrlState,
   mergeRestarts,
@@ -388,4 +391,48 @@ test('restarts on one origin merge and another origin stays separate', () => {
 
 test('formats how long a condition was open', () => {
   assert.deepEqual([0, 12, 125, 1500].map((minutes) => formatDuration(minutes * 60_000)), ['under 1m', '12m', '2h 5m', '1d 1h']);
+});
+
+test('request rates alert above the maximum and below the minimum', () => {
+  const cfg = config({ requestRateMax: 10, requestRateMin: 1 });
+  let state = initialUrlState();
+  let requests = 100;
+  let at = 0;
+  const step = (added) => {
+    requests += added;
+    at += 60_000;
+    const decided = decideUrl(state, { type: 'ok', url: URL, sample: sample({ requests }) }, cfg, at);
+    state = decided.state;
+    return decided.events.map((event) => `${event.kind}${event.recovery ? ' recovered' : ''}`);
+  };
+  assert.deepEqual(step(0), []);
+  assert.deepEqual(step(600), ['rate_high']);
+  assert.deepEqual(step(30), ['rate_high recovered', 'rate_low']);
+  assert.deepEqual(step(60), ['rate_low recovered']);
+
+  const off = decideUrl(state, { type: 'ok', url: URL, sample: sample({ requests }) }, config(), at + 60_000);
+  assert.deepEqual(off.events, []);
+});
+
+test('a slow probe alerts, and a probe without a response leaves the condition open', () => {
+  const cfg = { probeUrl: 'http://127.0.0.1/health?key=x', probeSlowMs: 500 };
+  const slow = decideSlow(initialCondition(), { status: 200, durationMs: 500 }, cfg);
+  assert.equal(slow.events[0].reason, 'probe took 500 ms, limit 500 ms');
+  assert.equal(slow.events[0].target, 'http://127.0.0.1/health');
+  const failed = decideSlow(slow.state, { status: null }, cfg);
+  assert.deepEqual([failed.state.open, failed.events], [true, []]);
+  const fast = decideSlow(failed.state, { status: 200, durationMs: 20 }, cfg);
+  assert.deepEqual([fast.state.open, fast.events[0].recovery], [false, true]);
+  assert.deepEqual(decideSlow(initialCondition(), { status: 200, durationMs: 9000 }, { ...cfg, probeSlowMs: 0 }).events, []);
+});
+
+test('a certificate close to its expiry alerts and repeats daily', () => {
+  const cfg = { probeUrl: 'https://127.0.0.1/', certWarnDays: 14 };
+  const day = 86_400_000;
+  const near = decideCert(initialCondition(), { certExpiresAt: 9.5 * day }, cfg, 0);
+  assert.equal(near.events[0].reason, 'certificate expires in 9 day(s), on 1970-01-10');
+  assert.equal(near.events[0].repeatMs, day);
+  const renewed = decideCert(near.state, { certExpiresAt: 90 * day }, cfg, 0);
+  assert.equal(renewed.events[0].recovery, true);
+  assert.deepEqual(decideCert(initialCondition(), { certExpiresAt: null }, cfg, 0).events, []);
 });

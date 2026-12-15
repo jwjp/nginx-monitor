@@ -1,4 +1,4 @@
-import { initialPidState, initialUrlState } from './decide.js';
+import { initialCondition, initialPidState, initialUrlState } from './decide.js';
 import { displayUrl } from './net.js';
 
 // After a longer gap the counters may have reset and grown past the old
@@ -17,6 +17,8 @@ function enabledUrlKinds(config) {
     ...(config.readingConnectionsThreshold > 0 ? ['reading'] : []),
     ...(config.writingConnectionsThreshold > 0 ? ['writing'] : []),
     ...(config.requestStallEnabled ? ['stall'] : []),
+    ...(config.requestRateMax > 0 ? ['rate_high'] : []),
+    ...(config.requestRateMin > 0 ? ['rate_low'] : []),
   ]);
 }
 
@@ -56,6 +58,8 @@ export function restoreState(history, config, now) {
   const restored = {
     urlStates,
     probeOpen: false,
+    slow: initialCondition(),
+    cert: initialCondition(),
     configTestOpen: false,
     lagOpen: false,
     pidState: {
@@ -71,8 +75,11 @@ export function restoreState(history, config, now) {
       urlStates.get(target).open[kind] = true;
       return true;
     }
-    if (kind === 'probe' && config.probeUrl && target === displayUrl(config.probeUrl)) {
-      restored.probeOpen = true;
+    if (config.probeUrl && target === displayUrl(config.probeUrl)) {
+      if (kind === 'probe') restored.probeOpen = true;
+      else if (kind === 'slow' && config.probeSlowMs > 0) restored.slow.open = true;
+      else if (kind === 'cert' && config.certWarnDays > 0) restored.cert.open = true;
+      else return false;
       return true;
     }
     if (kind === 'config_test' && target === 'nginx' && config.nginxTestEnabled) {

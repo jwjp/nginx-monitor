@@ -28,10 +28,10 @@ export function gateAlert(sent, event, now, durationMs) {
     delete next[key];
     return { send: true, sent: next };
   }
-  // A restart is an event, not a condition that stays true, so each one sends.
-  if (event.kind === 'restart') return { send: true, sent };
+  // These are events, not conditions that stay true, so each one sends.
+  if (event.kind === 'restart' || event.kind === 'summary') return { send: true, sent };
   const last = sent[key];
-  if (last !== undefined && (event.once === true || now - last < durationMs)) {
+  if (last !== undefined && (event.once === true || now - last < Math.max(durationMs, event.repeatMs ?? 0))) {
     return { send: false, sent };
   }
   return { send: true, sent: { ...sent, [key]: now } };
