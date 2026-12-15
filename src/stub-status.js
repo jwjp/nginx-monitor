@@ -7,21 +7,13 @@ const COUNTER_LINE = /^(\d+) (\d+) (\d+)$/;
 const ACTIVITY_LINE = /^Reading: ?(\d+) Writing: ?(\d+) Waiting: ?(\d+)$/;
 
 function parseCount(raw) {
-  if (!/^\d+$/.test(raw)) return null;
-  let asBig;
-  try {
-    asBig = BigInt(raw);
-  } catch {
-    return null;
-  }
-  const value = Number(asBig);
-  if (!Number.isSafeInteger(value) || BigInt(value) !== asBig) return null;
-  return value;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) ? value : null;
 }
 
 export function parseStubStatus(body) {
   if (typeof body !== 'string') return { ok: false, reason: 'bad_status_page' };
-  const lines = body.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+  const lines = body.split(/[\r\n]+/);
   const content = lines
     .map((line) => line.replace(/[ \t]+/g, ' ').trim())
     .filter((line) => line !== '');
@@ -70,10 +62,7 @@ export function diffSamples(previous, current) {
 }
 
 export function elapsedSeconds(previousAt, at) {
-  if (typeof previousAt !== 'number' || typeof at !== 'number') return 0;
-  const delta = at - previousAt;
-  if (!Number.isFinite(delta) || delta <= 0) return 0;
-  return Math.round(delta / 1000);
+  return Math.max(0, Math.round((at - previousAt) / 1000));
 }
 
 async function readCapped(response, cap) {
@@ -83,24 +72,13 @@ async function readCapped(response, cap) {
     return { oversize: true };
   }
 
-  const reader = response.body?.getReader();
-  if (!reader) {
-    const text = typeof response.text === 'function' ? await response.text() : '';
-    if (Buffer.byteLength(text) > cap) return { oversize: true };
-    return { text };
-  }
-
   const chunks = [];
   let size = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.byteLength;
-    if (size > cap) {
-      await reader.cancel();
-      return { oversize: true };
-    }
-    chunks.push(Buffer.from(value));
+  // Leaving the loop early cancels the body.
+  for await (const chunk of response.body ?? []) {
+    size += chunk.byteLength;
+    if (size > cap) return { oversize: true };
+    chunks.push(chunk);
   }
   return { text: Buffer.concat(chunks).toString('utf8') };
 }

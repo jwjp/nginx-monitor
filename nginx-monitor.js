@@ -4,7 +4,6 @@ import dotenv from 'dotenv';
 import cron from 'node-cron';
 import { isLoopbackHost, loadConfig } from './src/config.js';
 import {
-  alertAfter,
   decideCert,
   decideConfigTest,
   decideLag,
@@ -14,7 +13,6 @@ import {
   decideUrl,
   formatDuration,
   mergeRestarts,
-  recoverAfter,
   initialCondition,
   initialPidState,
   initialUrlState,
@@ -41,9 +39,7 @@ export function createContext(config, overrides = {}) {
   return {
     config,
     urlStates: new Map(config.statusUrls.map((url) => [url, initialUrlState()])),
-    probeOpen: false,
-    probeClearStreak: 0,
-    probeFailStreak: 0,
+    probe: initialCondition(),
     slow: initialCondition(),
     cert: initialCondition(),
     summaryDue: false,
@@ -63,40 +59,35 @@ export function createContext(config, overrides = {}) {
   };
 }
 
+// Each kind is also the name of its state in the context.
+const PROBE_KINDS = ['probe', 'slow', 'cert'];
+
 function reopen(ctx, event) {
   if (event.scope === 'url') {
-    const state = ctx.urlStates.get(event.url);
-    if (state?.open) state.open[event.kind] = true;
-    return;
+    ctx.urlStates.get(event.url).open[event.kind] = true;
   }
-  if (event.scope === 'probe') ctx.probeOpen = true;
-  if (event.scope === 'slow' || event.scope === 'cert') {
-    ctx[event.scope] = { ...ctx[event.scope], open: true };
-  }
+  if (PROBE_KINDS.includes(event.scope)) ctx[event.scope].open = true;
   if (event.scope === 'nginx-test') ctx.configTestOpen = true;
-  if (event.scope === 'pid') ctx.pidState = { ...ctx.pidState, open: true };
+  if (event.scope === 'pid') ctx.pidState.open = true;
   if (event.scope === 'monitor') ctx.lagOpen = true;
 }
 
 export function openConditions(ctx) {
   const open = [];
   const since = (item) => {
-    const openedAt = ctx.openedAt?.[`${item.target}::${item.kind}`];
+    const openedAt = ctx.openedAt[`${item.target}::${item.kind}`];
     return { ...item, since: openedAt === undefined ? null : new Date(openedAt).toISOString() };
   };
   for (const [url, state] of ctx.urlStates) {
-    for (const [kind, isOpen] of Object.entries(state.open ?? {})) {
+    for (const [kind, isOpen] of Object.entries(state.open)) {
       if (isOpen) open.push({ target: url, kind });
     }
   }
-  if (ctx.probeOpen && ctx.config.probeUrl) {
-    open.push({ target: displayUrl(ctx.config.probeUrl), kind: 'probe' });
-  }
-  for (const kind of ['slow', 'cert']) {
-    if (ctx[kind]?.open) open.push({ target: displayUrl(ctx.config.probeUrl), kind });
+  for (const kind of PROBE_KINDS) {
+    if (ctx[kind].open) open.push({ target: displayUrl(ctx.config.probeUrl), kind });
   }
   if (ctx.configTestOpen) open.push({ target: 'nginx', kind: 'config_test' });
-  if (ctx.pidState?.open) open.push({ target: 'nginx-pid', kind: 'config_test' });
+  if (ctx.pidState.open) open.push({ target: 'nginx-pid', kind: 'config_test' });
   if (ctx.lagOpen) open.push({ target: 'nginx-monitor', kind: 'lag' });
   return open.map(since);
 }
@@ -133,7 +124,6 @@ export function isHealthy(ctx) {
 // Records when each condition opened, so its recovery can say how long it
 // lasted. The entry stays until the recovery is delivered.
 function trackOpenedAt(ctx, events) {
-  ctx.openedAt ??= {};
   for (const event of events) {
     const key = `${event.target}::${event.kind}`;
     if (event.release) {
@@ -150,9 +140,9 @@ function trackOpenedAt(ctx, events) {
 async function runCycleBody(ctx) {
   const at = ctx.now();
   const { config } = ctx;
-  const skipped = ctx.skippedCycles ?? 0;
+  const skipped = ctx.skippedCycles;
   ctx.skippedCycles = 0;
-  const lag = decideLag(Boolean(ctx.lagOpen), skipped, config.skippedCyclesMin ?? 0);
+  const lag = decideLag(ctx.lagOpen, skipped, config.skippedCyclesMin);
   ctx.lagOpen = lag.open;
   const events = [...lag.events];
   const statuses = [];
@@ -180,16 +170,8 @@ async function runCycleBody(ctx) {
       ranges: config.probeAcceptedStatuses,
       host: config.probeHost,
     });
-    const decided = decideProbe(ctx.probeOpen, result, config.probeUrl, {
-      hold: recoverAfter(config),
-      clearStreak: ctx.probeClearStreak ?? 0,
-      confirm: alertAfter(config),
-      failStreak: ctx.probeFailStreak ?? 0,
-      host: config.probeHost,
-    });
-    ctx.probeOpen = decided.open;
-    ctx.probeClearStreak = decided.clearStreak;
-    ctx.probeFailStreak = decided.failStreak;
+    const decided = decideProbe(ctx.probe, result, config);
+    ctx.probe = decided.state;
     const slow = decideSlow(ctx.slow, result, config);
     ctx.slow = slow.state;
     const cert = decideCert(ctx.cert, result, config, at);
@@ -230,9 +212,6 @@ async function runCycleBody(ctx) {
       scope: 'monitor',
       kind: 'summary',
       target: 'nginx-monitor',
-      recovery: false,
-      release: false,
-      once: false,
       reason: summarize(history, at),
     });
   }
@@ -240,7 +219,6 @@ async function runCycleBody(ctx) {
   const merged = mergeRestarts(events);
   for (const event of merged) event.at ??= at;
   trackOpenedAt(ctx, merged);
-  ctx.undelivered ??= {};
   const ordered = orderDeliveries(merged, ctx.undelivered);
   const holdRecovery = new Set();
   let sentCount = 0;
@@ -307,7 +285,7 @@ async function runCycleBody(ctx) {
     pidCheckOk,
     masterPid,
     skippedCycles: skipped,
-    undelivered: Object.keys(ctx.undelivered ?? {}).length,
+    undelivered: Object.keys(ctx.undelivered).length,
     open: openConditions(ctx),
   }, config.maxHistory, ctx.historyFs);
 

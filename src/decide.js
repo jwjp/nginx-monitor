@@ -24,16 +24,10 @@ export function initialUrlState() {
   };
 }
 
-// A condition that flaps around its threshold would otherwise send an
-// incident and a recovery every cycle, because a recovery clears the throttle.
-export function recoverAfter(config) {
-  const value = config?.recoverAfterSamples;
-  return Number.isInteger(value) && value >= 1 ? value : 1;
-}
-
-export function alertAfter(config) {
-  const value = config?.alertAfterSamples;
-  return Number.isInteger(value) && value >= 1 ? value : 1;
+// An event is an incident unless it is marked as a recovery or a release. A
+// release closes a condition without a message.
+function recoveryOf(event) {
+  return { ...event, recovery: true };
 }
 
 function cloneState(state) {
@@ -43,36 +37,23 @@ function cloneState(state) {
     quietSamples: state.quietSamples,
     missedCycles: state.missedCycles,
     open: { ...state.open },
-    failStreak: { ...(state.failStreak ?? {}) },
-    clearStreak: { ...(state.clearStreak ?? {}) },
+    failStreak: { ...state.failStreak },
+    clearStreak: { ...state.clearStreak },
   };
 }
 
-function alert(events, fields) {
-  events.push({ recovery: false, release: false, once: false, ...fields });
+function urlEvent(kind, url, reason) {
+  return { scope: 'url', url, kind, target: url, reason };
 }
 
-function recover(events, fields) {
-  events.push({ recovery: true, release: false, once: false, ...fields });
-}
-
-function release(next, events, kind, target, url) {
+function release(next, events, kind, url) {
   if (!next.open[kind]) return;
-  events.push({
-    scope: 'url',
-    url,
-    kind,
-    target,
-    recovery: false,
-    release: true,
-    once: false,
-    reason: '',
-  });
+  events.push({ ...urlEvent(kind, url, ''), release: true });
   next.open[kind] = false;
 }
 
-function setFailure(next, events, kind, target, url, reason, extra = {}) {
-  alert(events, { scope: 'url', url, kind, target, reason, ...extra });
+function setFailure(next, events, kind, url, reason) {
+  events.push(urlEvent(kind, url, reason));
   next.open[kind] = true;
   next.clearStreak[kind] = 0;
 }
@@ -80,144 +61,88 @@ function setFailure(next, events, kind, target, url, reason, extra = {}) {
 // An open condition is already confirmed, so only a new one waits.
 function confirmed(next, streak, config, isOpen) {
   next.failStreak[streak] = (next.failStreak[streak] ?? 0) + 1;
-  return isOpen || next.failStreak[streak] >= alertAfter(config);
+  return isOpen || next.failStreak[streak] >= config.alertAfterSamples;
 }
 
+// A condition that flaps around its threshold would otherwise send an incident
+// and a recovery every cycle, because a recovery clears the throttle.
 // The streak is not reset on recovery. If the recovery post fails and the
 // condition is reopened, the next clear sample recovers it again at once.
-function clearFailure(next, events, kind, target, url, reason, hold = 1) {
+function clearFailure(next, events, kind, url, reason, config) {
   if (!next.open[kind]) return;
   next.clearStreak[kind] = (next.clearStreak[kind] ?? 0) + 1;
-  if (next.clearStreak[kind] < hold) return;
-  recover(events, { scope: 'url', url, kind, target, reason });
+  if (next.clearStreak[kind] < config.recoverAfterSamples) return;
+  events.push(recoveryOf(urlEvent(kind, url, reason)));
   next.open[kind] = false;
 }
 
-function evaluateGauges(next, events, counts, config, target, url) {
-  evaluateGauge(next, events, {
-    kind: 'active',
-    threshold: config.activeConnectionsThreshold,
-    value: counts.active,
-    label: 'active connections',
-    target,
-    url,
-    config,
-  });
-  evaluateGauge(next, events, {
-    kind: 'waiting',
-    threshold: config.waitingConnectionsThreshold,
-    value: counts.waiting,
-    label: 'waiting connections',
-    target,
-    url,
-    config,
-  });
-  evaluateGauge(next, events, {
-    kind: 'reading',
-    threshold: config.readingConnectionsThreshold,
-    value: counts.reading,
-    label: 'reading connections',
-    target,
-    url,
-    config,
-  });
-  evaluateGauge(next, events, {
-    kind: 'writing',
-    threshold: config.writingConnectionsThreshold,
-    value: counts.writing,
-    label: 'writing connections',
-    target,
-    url,
-    config,
-  });
-}
-
-function evaluateGauge(next, events, { kind, threshold, value, label, target, url, config }) {
-  const firing = threshold > 0 && value >= threshold;
+function evaluateLimit(next, events, kind, url, config, { firing, incident, recovery }) {
   if (firing) {
-    if (!confirmed(next, kind, config, next.open[kind])) return;
-    setFailure(next, events, kind, target, url, `${label} ${value} reached ${threshold}`);
+    if (confirmed(next, kind, config, next.open[kind])) setFailure(next, events, kind, url, incident);
     return;
   }
   next.failStreak[kind] = 0;
-  clearFailure(next, events, kind, target, url, `${label} ${value} are below ${threshold}`, recoverAfter(config));
+  clearFailure(next, events, kind, url, recovery, config);
+}
+
+function evaluateGauges(next, events, counts, config, url) {
+  for (const [kind, threshold] of [
+    ['active', config.activeConnectionsThreshold],
+    ['waiting', config.waitingConnectionsThreshold],
+    ['reading', config.readingConnectionsThreshold],
+    ['writing', config.writingConnectionsThreshold],
+  ]) {
+    const text = `${kind} connections ${counts[kind]}`;
+    evaluateLimit(next, events, kind, url, config, {
+      firing: threshold > 0 && counts[kind] >= threshold,
+      incident: `${text} reached ${threshold}`,
+      recovery: `${text} are below ${threshold}`,
+    });
+  }
 }
 
 // Requests per second over the interval, the monitor's own requests included.
-function evaluateRates(next, events, requestsDelta, elapsed, config, target, url) {
+function evaluateRates(next, events, requestsDelta, elapsed, config, url) {
   if (elapsed <= 0) return;
   const rate = requestsDelta / elapsed;
-  const max = config.requestRateMax ?? 0;
-  const min = config.requestRateMin ?? 0;
-  const check = (kind, firing, incident, recovery) => {
-    if (firing) {
-      if (confirmed(next, kind, config, next.open[kind])) setFailure(next, events, kind, target, url, incident);
-      return;
-    }
-    next.failStreak[kind] = 0;
-    clearFailure(next, events, kind, target, url, recovery, recoverAfter(config));
-  };
+  const { requestRateMax: max, requestRateMin: min } = config;
   const text = `${rate.toFixed(1)} requests/s`;
-  check('rate_high', max > 0 && rate >= max, `${text} reached ${max}`, `${text} is below ${max}`);
-  check('rate_low', min > 0 && rate < min, `${text} fell below ${min}`, `${text} is at least ${min}`);
+  evaluateLimit(next, events, 'rate_high', url, config, {
+    firing: max > 0 && rate >= max,
+    incident: `${text} reached ${max}`,
+    recovery: `${text} is below ${max}`,
+  });
+  evaluateLimit(next, events, 'rate_low', url, config, {
+    firing: min > 0 && rate < min,
+    incident: `${text} fell below ${min}`,
+    recovery: `${text} is at least ${min}`,
+  });
 }
 
-// Every stub_status fetch and every probe is itself counted in `requests`, so
-// a delta at or below the monitor's own traffic means no outside request.
-function ownRequests(next, config, url) {
-  const table = config.ownRequestsByUrl;
-  const perCycle = table && Object.prototype.hasOwnProperty.call(table, url)
-    ? table[url]
-    : (config.ownRequestsPerCycle ?? 0);
-  return perCycle * (next.missedCycles + 1);
-}
-
-function evaluateStall(next, events, requestsDelta, config, target, url) {
-  if (!config.requestStallEnabled) {
-    clearFailure(next, events, 'stall', target, url, 'requests are moving');
-    next.quietSamples = 0;
-    return;
-  }
-  if (requestsDelta > ownRequests(next, config, url)) {
+function evaluateStall(next, events, requestsDelta, config, url) {
+  if (!config.requestStallEnabled) return;
+  // Every stub_status fetch and every probe is itself counted in `requests`, so
+  // a delta at or below the monitor's own traffic means no outside request.
+  if (requestsDelta > config.ownRequestsByUrl[url] * (next.missedCycles + 1)) {
     next.seenBusySample = true;
     next.quietSamples = 0;
-    clearFailure(next, events, 'stall', target, url, 'requests are moving', recoverAfter(config));
+    clearFailure(next, events, 'stall', url, 'requests are moving', config);
     return;
   }
-  if (next.seenBusySample) {
-    next.quietSamples += 1;
-    if (config.requestStallWindows > 0 && next.quietSamples >= config.requestStallWindows) {
-      setFailure(
-        next,
-        events,
-        'stall',
-        target,
-        url,
-        `no outside requests for ${next.quietSamples} samples`,
-      );
-    }
+  if (!next.seenBusySample) return;
+  next.quietSamples += 1;
+  if (config.requestStallWindows > 0 && next.quietSamples >= config.requestStallWindows) {
+    setFailure(next, events, 'stall', url, `no outside requests for ${next.quietSamples} samples`);
   }
-}
-
-function countsOf(sample) {
-  return {
-    active: sample.active,
-    accepts: sample.accepts,
-    handled: sample.handled,
-    requests: sample.requests,
-    reading: sample.reading,
-    writing: sample.writing,
-    waiting: sample.waiting,
-  };
 }
 
 export function decideUrl(state, observation, config, at) {
   const next = cloneState(state);
   const events = [];
-  const target = observation.url;
-  const url = observation.url;
+  const { url } = observation;
 
-  if (observation.type === 'down' || observation.type === 'bad_status_page') {
+  if (observation.type !== 'ok') {
+    const record = { url, state: observation.type, restart: false };
     next.quietSamples = 0;
     if (next.lastGood) next.missedCycles += 1;
     // `down` and `bad_status_page` share one streak, so a page that alternates
@@ -225,221 +150,107 @@ export function decideUrl(state, observation, config, at) {
     // so it ends every gauge streak.
     next.failStreak = { fetch: next.failStreak.fetch ?? 0 };
     const isOpen = next.open.down || next.open.bad_status_page;
-    if (!confirmed(next, 'fetch', config, isOpen)) {
-      return { state: next, events, record: { url, state: observation.type, restart: false } };
+    if (!confirmed(next, 'fetch', config, isOpen)) return { state: next, events, record };
+
+    if (observation.type === 'down') {
+      release(next, events, 'bad_status_page', url);
+      setFailure(next, events, 'down', url, `stub_status unreachable: ${observation.reason}`);
+    } else {
+      release(next, events, 'down', url);
+      setFailure(next, events, 'bad_status_page', url, 'stub_status page was not recognized');
     }
+    return { state: next, events, record };
   }
 
-  if (observation.type === 'down') {
-    release(next, events, 'bad_status_page', target, url);
-    const cause = observation.reason ? `: ${observation.reason}` : '';
-    setFailure(next, events, 'down', target, url, `stub_status unreachable${cause}`);
-    return { state: next, events, record: { url, state: 'down', restart: false } };
-  }
-
-  if (observation.type === 'bad_status_page') {
-    release(next, events, 'down', target, url);
-    setFailure(next, events, 'bad_status_page', target, url, 'stub_status page was not recognized');
-    return { state: next, events, record: { url, state: 'bad_status_page', restart: false } };
-  }
-
-  const hold = recoverAfter(config);
   next.failStreak.fetch = 0;
-  clearFailure(next, events, 'down', target, url, 'stub_status is reachable', hold);
-  clearFailure(next, events, 'bad_status_page', target, url, 'stub_status page is valid', hold);
+  clearFailure(next, events, 'down', url, 'stub_status is reachable', config);
+  clearFailure(next, events, 'bad_status_page', url, 'stub_status page is valid', config);
 
-  const counts = countsOf(observation.sample);
-  if (!next.lastGood) {
-    next.lastGood = { ...counts, at };
-    evaluateGauges(next, events, counts, config, target, url);
-    return {
-      state: next,
-      events,
-      record: { url, state: 'ok', restart: false, ...counts, elapsedSeconds: null, deltas: null },
-    };
+  const counts = observation.sample;
+  const record = { url, state: 'ok', restart: false, ...counts, elapsedSeconds: null, deltas: null };
+  const previous = next.lastGood;
+  next.lastGood = { ...counts, at };
+  if (!previous) {
+    evaluateGauges(next, events, counts, config, url);
+    return { state: next, events, record };
   }
 
-  const diff = diffSamples(next.lastGood, counts);
-  const elapsed = elapsedSeconds(next.lastGood.at, at);
-  if (diff.restart) {
-    alert(events, {
-      scope: 'url',
-      url,
-      kind: 'restart',
-      target,
-      reason: 'counters moved backward',
-    });
-    release(next, events, 'dropped', target, url);
-    release(next, events, 'stall', target, url);
+  const { restart, ...deltas } = diffSamples(previous, counts);
+  record.elapsedSeconds = elapsedSeconds(previous.at, at);
+  if (restart) {
+    record.restart = true;
+    events.push(urlEvent('restart', url, 'counters moved backward'));
+    release(next, events, 'dropped', url);
+    release(next, events, 'stall', url);
     next.quietSamples = 0;
     next.missedCycles = 0;
-    next.lastGood = { ...counts, at };
-    evaluateGauges(next, events, counts, config, target, url);
-    return {
-      state: next,
-      events,
-      record: {
-        url,
-        state: 'ok',
-        restart: true,
-        ...counts,
-        elapsedSeconds: elapsed,
-        deltas: null,
-      },
-    };
+    evaluateGauges(next, events, counts, config, url);
+    return { state: next, events, record };
   }
 
-  if (config.droppedConnectionsMin > 0 && diff.dropped >= config.droppedConnectionsMin) {
-    setFailure(next, events, 'dropped', target, url, `dropped ${diff.dropped} connections`);
+  record.deltas = deltas;
+  const min = config.droppedConnectionsMin;
+  if (min > 0 && deltas.dropped >= min) {
+    setFailure(next, events, 'dropped', url, `dropped ${deltas.dropped} connections`);
   } else {
-    clearFailure(
-      next,
-      events,
-      'dropped',
-      target,
-      url,
-      `dropped connections fell below ${config.droppedConnectionsMin}`,
-      hold,
-    );
+    clearFailure(next, events, 'dropped', url, `dropped connections fell below ${min}`, config);
   }
-
-  evaluateGauges(next, events, counts, config, target, url);
-  evaluateRates(next, events, diff.requests, elapsed, config, target, url);
-  evaluateStall(next, events, diff.requests, config, target, url);
+  evaluateGauges(next, events, counts, config, url);
+  evaluateRates(next, events, deltas.requests, record.elapsedSeconds, config, url);
+  evaluateStall(next, events, deltas.requests, config, url);
   next.missedCycles = 0;
-  next.lastGood = { ...counts, at };
+  return { state: next, events, record };
+}
 
-  return {
-    state: next,
-    events,
-    record: {
-      url,
-      state: 'ok',
-      restart: false,
-      ...counts,
-      elapsedSeconds: elapsed,
-      deltas: {
-        accepts: diff.accepts,
-        handled: diff.handled,
-        requests: diff.requests,
-        dropped: diff.dropped,
-      },
-    },
-  };
+// A check that alerts at once and recovers on the first good sample.
+function decideSwitch(open, firing, event, incident, recovery) {
+  if (firing) return { open: true, events: [{ ...event, reason: incident }] };
+  return { open: false, events: open ? [recoveryOf({ ...event, reason: recovery })] : [] };
 }
 
 export function decideLag(open, skipped, min) {
-  if (min > 0 && skipped >= min) {
-    return {
-      open: true,
-      events: [{
-        scope: 'monitor',
-        kind: 'lag',
-        target: 'nginx-monitor',
-        recovery: false,
-        release: false,
-        once: false,
-        reason: `skipped ${skipped} cycle(s) because the previous cycle was still running`,
-      }],
-    };
-  }
-  if (open) {
-    return {
-      open: false,
-      events: [{
-        scope: 'monitor',
-        kind: 'lag',
-        target: 'nginx-monitor',
-        recovery: true,
-        release: false,
-        once: false,
-        reason: 'cycles are keeping up',
-      }],
-    };
-  }
-  return { open: false, events: [] };
-}
-
-export function decideProbe(open, result, url, {
-  hold = 1,
-  clearStreak = 0,
-  confirm = 1,
-  failStreak = 0,
-  host = null,
-} = {}) {
-  const target = displayUrl(url);
-  const statusText = result.status == null ? (result.error ?? 'error') : String(result.status);
-  const reason = `${statusText} ${target}${host ? ` as ${host}` : ''}`;
-  if (result.ok) {
-    if (!open) return { open: false, clearStreak, failStreak: 0, events: [] };
-    const streak = clearStreak + 1;
-    if (streak < hold) return { open: true, clearStreak: streak, failStreak: 0, events: [] };
-    return {
-      open: false,
-      clearStreak: streak,
-      failStreak: 0,
-      events: [recoverEvent('probe', target, reason)],
-    };
-  }
-  const fails = failStreak + 1;
-  if (!open && fails < confirm) return { open: false, clearStreak: 0, failStreak: fails, events: [] };
-  return {
-    open: true,
-    clearStreak: 0,
-    failStreak: fails,
-    events: [{
-      scope: 'probe',
-      kind: 'probe',
-      target,
-      recovery: false,
-      release: false,
-      once: false,
-      reason,
-    }],
-  };
-}
-
-function recoverEvent(scope, target, reason) {
-  return {
-    scope,
-    kind: scope === 'probe' ? 'probe' : 'config_test',
-    target,
-    recovery: true,
-    release: false,
-    once: false,
-    reason,
-  };
+  return decideSwitch(
+    open,
+    min > 0 && skipped >= min,
+    { scope: 'monitor', kind: 'lag', target: 'nginx-monitor' },
+    `skipped ${skipped} cycle(s) because the previous cycle was still running`,
+    'cycles are keeping up',
+  );
 }
 
 export function initialCondition() {
   return { open: false, failStreak: 0, clearStreak: 0 };
 }
 
-function decideCondition(state, firing, { confirm, hold }, event) {
+function decideCondition(state, firing, { alertAfterSamples, recoverAfterSamples }, event) {
   if (firing) {
     const failStreak = state.failStreak + 1;
-    const open = state.open || failStreak >= confirm;
-    return {
-      state: { open, failStreak, clearStreak: 0 },
-      events: open ? [{ recovery: false, release: false, once: false, ...event }] : [],
-    };
+    const open = state.open || failStreak >= alertAfterSamples;
+    return { state: { open, failStreak, clearStreak: 0 }, events: open ? [event] : [] };
   }
   if (!state.open) return { state: { ...state, failStreak: 0 }, events: [] };
   const clearStreak = state.clearStreak + 1;
-  const open = clearStreak < hold;
-  return {
-    state: { open, failStreak: 0, clearStreak },
-    events: open ? [] : [{ recovery: true, release: false, once: false, ...event }],
-  };
+  const open = clearStreak < recoverAfterSamples;
+  return { state: { open, failStreak: 0, clearStreak }, events: open ? [] : [recoveryOf(event)] };
+}
+
+export function decideProbe(state, result, config) {
+  const target = displayUrl(config.probeUrl);
+  const host = config.probeHost ? ` as ${config.probeHost}` : '';
+  return decideCondition(state, !result.ok, config, {
+    scope: 'probe',
+    kind: 'probe',
+    target,
+    reason: `${result.status ?? result.error} ${target}${host}`,
+  });
 }
 
 // A probe without a response says nothing about speed, so it only ends the streak.
 export function decideSlow(state, result, config) {
-  const limit = config.probeSlowMs ?? 0;
+  const limit = config.probeSlowMs;
   if (limit <= 0) return { state, events: [] };
   if (result.status == null) return { state: { ...state, failStreak: 0 }, events: [] };
-  const firing = result.durationMs >= limit;
-  return decideCondition(state, firing, { confirm: alertAfter(config), hold: recoverAfter(config) }, {
+  return decideCondition(state, result.durationMs >= limit, config, {
     scope: 'slow',
     kind: 'slow',
     target: displayUrl(config.probeUrl),
@@ -450,10 +261,11 @@ export function decideSlow(state, result, config) {
 const DAY_MS = 24 * 60 * 60_000;
 
 export function decideCert(state, result, config, at) {
-  const limit = config.certWarnDays ?? 0;
+  const limit = config.certWarnDays;
   if (limit <= 0 || result.certExpiresAt == null) return { state, events: [] };
   const left = (result.certExpiresAt - at) / DAY_MS;
-  return decideCondition(state, left < limit, { confirm: 1, hold: recoverAfter(config) }, {
+  const samples = { alertAfterSamples: 1, recoverAfterSamples: config.recoverAfterSamples };
+  return decideCondition(state, left < limit, samples, {
     scope: 'cert',
     kind: 'cert',
     target: displayUrl(config.probeUrl),
@@ -464,35 +276,13 @@ export function decideCert(state, result, config, at) {
 }
 
 export function decideConfigTest(open, result) {
-  const target = 'nginx';
-  if (result.ok) {
-    if (!open) return { open: false, events: [] };
-    return {
-      open: false,
-      events: [{
-        scope: 'nginx-test',
-        kind: 'config_test',
-        target,
-        recovery: true,
-        release: false,
-        once: false,
-        reason: 'nginx -t passed',
-      }],
-    };
-  }
-  const reason = result.stderr ? `nginx -t failed: ${result.stderr}` : 'nginx -t failed';
-  return {
-    open: true,
-    events: [{
-      scope: 'nginx-test',
-      kind: 'config_test',
-      target,
-      recovery: false,
-      release: false,
-      once: false,
-      reason,
-    }],
-  };
+  return decideSwitch(
+    open,
+    !result.ok,
+    { scope: 'nginx-test', kind: 'config_test', target: 'nginx' },
+    result.stderr ? `nginx -t failed: ${result.stderr}` : 'nginx -t failed',
+    'nginx -t passed',
+  );
 }
 
 export function initialPidState() {
@@ -500,53 +290,19 @@ export function initialPidState() {
 }
 
 export function decidePid(state, result) {
-  const target = 'nginx-pid';
-  if (!result.ok) {
-    return {
-      state: { pid: state.pid, open: true },
-      pidCheckOk: false,
-      masterPid: null,
-      events: [{
-        scope: 'pid',
-        kind: 'config_test',
-        target,
-        recovery: false,
-        release: false,
-        once: true,
-        reason: 'pid file is missing or malformed',
-      }],
-    };
-  }
-
-  const events = [];
-  if (state.open) {
-    events.push({
-      scope: 'pid',
-      kind: 'config_test',
-      target,
-      recovery: true,
-      release: false,
-      once: false,
-      reason: 'pid file is readable',
-    });
-  }
+  const base = { scope: 'pid', target: 'nginx-pid' };
+  const { open, events } = decideSwitch(
+    state.open,
+    !result.ok,
+    { ...base, kind: 'config_test', once: true },
+    'pid file is missing or malformed',
+    'pid file is readable',
+  );
+  if (!result.ok) return { state: { pid: state.pid, open }, pidCheckOk: false, masterPid: null, events };
   if (state.pid !== null && state.pid !== result.pid) {
-    events.push({
-      scope: 'pid',
-      kind: 'restart',
-      target,
-      recovery: false,
-      release: false,
-      once: false,
-      reason: `master pid changed from ${state.pid} to ${result.pid}`,
-    });
+    events.push({ ...base, kind: 'restart', reason: `master pid changed from ${state.pid} to ${result.pid}` });
   }
-  return {
-    state: { pid: result.pid, open: false },
-    pidCheckOk: true,
-    masterPid: result.pid,
-    events,
-  };
+  return { state: { pid: result.pid, open }, pidCheckOk: true, masterPid: result.pid, events };
 }
 
 // Status URLs on one origin read the same counters, and the master pid changes

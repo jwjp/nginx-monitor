@@ -53,7 +53,7 @@ test('restores open conditions with their start and skips the ones now disabled'
   );
   assert.equal(state.urlStates.get(STATUS).open.down, true);
   assert.equal(state.urlStates.get(STATUS).open.active, false);
-  assert.equal(state.probeOpen, true);
+  assert.equal(state.probe.open, true);
   assert.deepEqual(state.openedAt, {
     [`${STATUS}::down`]: NOW - 30 * MINUTE,
     'http://127.0.0.1/health::probe': NOW - MINUTE,

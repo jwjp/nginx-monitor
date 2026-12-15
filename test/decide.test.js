@@ -12,7 +12,6 @@ import {
   initialPidState,
   initialUrlState,
   mergeRestarts,
-  recoverAfter,
 } from '../src/decide.js';
 
 const URL = 'http://127.0.0.1/nginx_status';
@@ -24,6 +23,9 @@ function config(overrides = {}) {
     waitingConnectionsThreshold: 0,
     requestStallEnabled: false,
     requestStallWindows: 5,
+    ownRequestsByUrl: { [URL]: 0 },
+    alertAfterSamples: 1,
+    recoverAfterSamples: 1,
     ...overrides,
   };
 }
@@ -193,11 +195,11 @@ test('a flapping gauge stays open until enough clear samples in a row', () => {
     return result.events.filter((event) => event.kind === 'active');
   };
 
-  assert.equal(step(12)[0].recovery, false);
+  assert.equal(step(12)[0].recovery, undefined);
   assert.deepEqual(step(5), []);
   assert.deepEqual(step(5), []);
   // A firing sample inside the hold restarts the clear count.
-  assert.equal(step(12)[0].recovery, false);
+  assert.equal(step(12)[0].recovery, undefined);
   assert.equal(state.open.active, true);
   assert.deepEqual(step(5), []);
   assert.deepEqual(step(5), []);
@@ -220,27 +222,15 @@ test('a reopened condition recovers on the next clear sample', () => {
   assert.equal(again.events.some((event) => event.kind === 'down' && event.recovery), true);
 });
 
-test('recoverAfter falls back to 1 for a missing or invalid value', () => {
-  assert.equal(recoverAfter({}), 1);
-  assert.equal(recoverAfter({ recoverAfterSamples: 0 }), 1);
-  assert.equal(recoverAfter({ recoverAfterSamples: 4 }), 4);
-});
-
 test('a probe recovery waits for the hold', () => {
-  const url = 'http://127.0.0.1/health';
-  const failed = decideProbe(false, { ok: false, status: 502 }, url, { hold: 2 });
-  assert.equal(failed.open, true);
-  const first = decideProbe(failed.open, { ok: true, status: 200 }, url, {
-    hold: 2,
-    clearStreak: failed.clearStreak,
-  });
-  assert.equal(first.open, true);
+  const cfg = config({ probeUrl: 'http://127.0.0.1/health', recoverAfterSamples: 2 });
+  const failed = decideProbe(initialCondition(), { ok: false, status: 502 }, cfg);
+  assert.equal(failed.state.open, true);
+  const first = decideProbe(failed.state, { ok: true, status: 200 }, cfg);
+  assert.equal(first.state.open, true);
   assert.deepEqual(first.events, []);
-  const second = decideProbe(first.open, { ok: true, status: 200 }, url, {
-    hold: 2,
-    clearStreak: first.clearStreak,
-  });
-  assert.equal(second.open, false);
+  const second = decideProbe(first.state, { ok: true, status: 200 }, cfg);
+  assert.equal(second.state.open, false);
   assert.equal(second.events[0].recovery, true);
 });
 
@@ -277,7 +267,7 @@ test('a missing pid file alerts once until it is readable, and a new pid is a re
 });
 
 test('stall ignores the monitor own requests and a down sample breaks the quiet run', () => {
-  const enabled = config({ requestStallEnabled: true, requestStallWindows: 2, ownRequestsPerCycle: 1 });
+  const enabled = config({ requestStallEnabled: true, requestStallWindows: 2, ownRequestsByUrl: { [URL]: 1 } });
   let state = initialUrlState();
   let at = 0;
   let requests = 100;
@@ -302,12 +292,11 @@ test('stall ignores the monitor own requests and a down sample breaks the quiet 
   assert.deepEqual(step(1), ['stall']);
 });
 
-test('stall quiet budget follows this URL origin and ignores a larger global count', () => {
+test('stall quiet budget follows the count of this URL', () => {
   const enabled = config({
     requestStallEnabled: true,
     requestStallWindows: 1,
     ownRequestsByUrl: { [URL]: 1 },
-    ownRequestsPerCycle: 5,
   });
   let state = initialUrlState();
   ({ state } = decideUrl(state, { type: 'ok', url: URL, sample: sample({ requests: 10 }) }, enabled, 0));
@@ -369,11 +358,12 @@ test('dropped alerts on the first interval whatever the confirmation count is', 
 });
 
 test('a probe waits for the confirmation count', () => {
+  const cfg = config({ probeUrl: 'http://127.0.0.1/', alertAfterSamples: 2 });
   const failed = { ok: false, status: 502 };
-  const first = decideProbe(false, failed, 'http://127.0.0.1/', { confirm: 2 });
-  assert.deepEqual([first.open, first.events.length], [false, 0]);
-  const second = decideProbe(false, failed, 'http://127.0.0.1/', { confirm: 2, failStreak: first.failStreak });
-  assert.deepEqual([second.open, second.events.length], [true, 1]);
+  const first = decideProbe(initialCondition(), failed, cfg);
+  assert.deepEqual([first.state.open, first.events.length], [false, 0]);
+  const second = decideProbe(first.state, failed, cfg);
+  assert.deepEqual([second.state.open, second.events.length], [true, 1]);
 });
 
 test('restarts on one origin merge and another origin stays separate', () => {
@@ -415,7 +405,7 @@ test('request rates alert above the maximum and below the minimum', () => {
 });
 
 test('a slow probe alerts, and a probe without a response leaves the condition open', () => {
-  const cfg = { probeUrl: 'http://127.0.0.1/health?key=x', probeSlowMs: 500 };
+  const cfg = config({ probeUrl: 'http://127.0.0.1/health?key=x', probeSlowMs: 500 });
   const slow = decideSlow(initialCondition(), { status: 200, durationMs: 500 }, cfg);
   assert.equal(slow.events[0].reason, 'probe took 500 ms, limit 500 ms');
   assert.equal(slow.events[0].target, 'http://127.0.0.1/health');
@@ -427,7 +417,7 @@ test('a slow probe alerts, and a probe without a response leaves the condition o
 });
 
 test('a certificate close to its expiry alerts and repeats daily', () => {
-  const cfg = { probeUrl: 'https://127.0.0.1/', certWarnDays: 14 };
+  const cfg = config({ probeUrl: 'https://127.0.0.1/', certWarnDays: 14 });
   const day = 86_400_000;
   const near = decideCert(initialCondition(), { certExpiresAt: 9.5 * day }, cfg, 0);
   assert.equal(near.events[0].reason, 'certificate expires in 9 day(s), on 1970-01-10');

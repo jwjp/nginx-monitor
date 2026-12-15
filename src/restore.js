@@ -57,7 +57,7 @@ export function restoreState(history, config, now) {
   const pidSnapshot = snapshots.find(({ snapshot }) => Number.isSafeInteger(snapshot.masterPid));
   const restored = {
     urlStates,
-    probeOpen: false,
+    probe: initialCondition(),
     slow: initialCondition(),
     cert: initialCondition(),
     configTestOpen: false,
@@ -76,7 +76,7 @@ export function restoreState(history, config, now) {
       return true;
     }
     if (config.probeUrl && target === displayUrl(config.probeUrl)) {
-      if (kind === 'probe') restored.probeOpen = true;
+      if (kind === 'probe') restored.probe.open = true;
       else if (kind === 'slow' && config.probeSlowMs > 0) restored.slow.open = true;
       else if (kind === 'cert' && config.certWarnDays > 0) restored.cert.open = true;
       else return false;
