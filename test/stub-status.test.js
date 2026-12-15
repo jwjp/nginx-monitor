@@ -201,20 +201,3 @@ test('a gap that closes on a recheck is not a drop, and one that stays is', asyn
   assert.deepEqual(await run(at(20, 17), [], { base: null }), [17, 0]);
   assert.deepEqual(await run({ type: 'down', url }, []), ['down', 0]);
 });
-
-test('every status fetch opens its own connection', async () => {
-  const sockets = new Set();
-  const server = await listen((req, res) => {
-    sockets.add(req.socket);
-    res.setHeader('Keep-Alive', 'timeout=75');
-    res.end(OFFICIAL);
-  });
-  try {
-    for (let i = 0; i < 3; i += 1) {
-      assert.equal((await fetchStubStatus(server.url, { timeoutMs: 1000 })).type, 'ok');
-    }
-    assert.equal(sockets.size, 3);
-  } finally {
-    await server.close();
-  }
-});

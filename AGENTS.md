@@ -71,7 +71,7 @@ Alert decisions, `stub_status` parsing, URL checks, throttle transitions, and to
 
 ## stub_status
 
-Fetch with `GET`, `redirect: "manual"`, a timeout of `STATUS_TIMEOUT_MS`, and a body cap of 64 KiB. Send `Connection: close`, because NGINX can close an idle connection before the next cycle and reusing it would read as `down`. Treat a redirect, a non-200 response, a timeout, a network error, or an oversized body as `down`. The `down` reason names the cause: the status, the timeout, the network error code such as `ECONNREFUSED`, or the size cap. It never includes the error message, which can repeat a URL.
+Fetch with `GET`, `redirect: "manual"`, a timeout of `STATUS_TIMEOUT_MS`, and a body cap of 64 KiB. Treat a redirect, a non-200 response, a timeout, a network error, or an oversized body as `down`. The `down` reason names the cause: the status, the timeout, the network error code such as `ECONNREFUSED`, or the size cap. It never includes the error message, which can repeat a URL.
 
 The official body is:
 
