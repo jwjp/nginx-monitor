@@ -1,14 +1,18 @@
+import { describeFetchError } from './net.js';
+
 // Slack reads <, > and & as control syntax, so `nginx -t` stderr that echoes
 // config text could otherwise post a link or a <!channel> mention.
 export function escapeSlack(value) {
   return String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
-export function formatAlert({ target, kind, at, reason, recovery }, deliveredAt = at) {
+export function formatAlert({ target, kind, at, reason, recovery }, deliveredAt = at, monitorName = '') {
   const stamp = new Date(at).toISOString();
   const label = recovery ? `${kind} recovered` : kind;
   const late = deliveredAt !== at ? `\ndelivered late at ${new Date(deliveredAt).toISOString()}` : '';
-  return `[nginx] ${escapeSlack(target)} ${label}\n${stamp}\n${escapeSlack(reason)}${late}`;
+  // Every host watches the same loopback URL, so the name tells them apart.
+  const host = monitorName ? `${escapeSlack(monitorName)} ` : '';
+  return `[nginx] ${host}${escapeSlack(target)} ${label}\n${stamp}\n${escapeSlack(reason)}${late}`;
 }
 
 export function gateAlert(sent, event, now, durationMs) {
@@ -24,10 +28,10 @@ export function gateAlert(sent, event, now, durationMs) {
     delete next[key];
     return { send: true, sent: next };
   }
-  // A restart is an event, not a condition that stays true, so each one sends.
-  if (event.kind === 'restart') return { send: true, sent };
+  // These are events, not conditions that stay true, so each one sends.
+  if (event.kind === 'restart' || event.kind === 'summary') return { send: true, sent };
   const last = sent[key];
-  if (last !== undefined && (event.once === true || now - last < durationMs)) {
+  if (last !== undefined && (event.once === true || now - last < Math.max(durationMs, event.repeatMs ?? 0))) {
     return { send: false, sent };
   }
   return { send: true, sent: { ...sent, [key]: now } };
@@ -72,6 +76,17 @@ export function orderDeliveries(events, undelivered = {}) {
   return [...backlog, ...events];
 }
 
+export class SlackStatusError extends Error {
+  constructor(status) {
+    super(`HTTP ${status}`);
+    this.name = 'SlackStatusError';
+  }
+}
+
+export function describeSlackError(error, timeoutMs) {
+  return error instanceof SlackStatusError ? error.message : describeFetchError(error, timeoutMs);
+}
+
 export async function sendSlack(webhookUrl, text, { timeoutMs, fetchImpl = globalThis.fetch }) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -85,7 +100,7 @@ export async function sendSlack(webhookUrl, text, { timeoutMs, fetchImpl = globa
     });
     await response.body?.cancel();
     if (response.status < 200 || response.status >= 300) {
-      throw new Error(`slack status ${response.status}`);
+      throw new SlackStatusError(response.status);
     }
   } finally {
     clearTimeout(timer);

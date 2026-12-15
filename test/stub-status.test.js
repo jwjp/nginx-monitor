@@ -1,7 +1,13 @@
 import http from 'node:http';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { diffSamples, fetchStubStatus, parseStubStatus } from '../src/stub-status.js';
+import {
+  diffSamples,
+  fetchAllStatus,
+  fetchStubStatus,
+  parseStubStatus,
+  recheckDropped,
+} from '../src/stub-status.js';
 
 const OFFICIAL = `Active connections: 291
 server accepts handled requests
@@ -123,24 +129,26 @@ test('fetch classifies a live page, a redirect, a non-200, an oversized body, an
     assert.equal(ok.sample.active, 291);
 
     const redirect = await fetchStubStatus(server.url.replace('/nginx_status', '/redirect'), { timeoutMs: 1000 });
-    assert.deepEqual(redirect, { type: 'down' });
+    assert.deepEqual(redirect, { type: 'down', reason: 'redirect 302' });
 
     const missing = await fetchStubStatus(server.url.replace('/nginx_status', '/missing'), { timeoutMs: 1000 });
-    assert.deepEqual(missing, { type: 'down' });
+    assert.deepEqual(missing, { type: 'down', reason: 'HTTP 503' });
 
     const big = await fetchStubStatus(server.url.replace('/nginx_status', '/big'), { timeoutMs: 1000 });
-    assert.deepEqual(big, { type: 'down' });
+    assert.deepEqual(big, { type: 'down', reason: 'body over 64 KiB' });
 
     const html = await fetchStubStatus(server.url.replace('/nginx_status', '/html'), { timeoutMs: 1000 });
     assert.deepEqual(html, { type: 'bad_status_page' });
 
     const before = hits;
     const hung = await fetchStubStatus(server.url.replace('/nginx_status', '/hang'), { timeoutMs: 50 });
-    assert.deepEqual(hung, { type: 'down' });
+    assert.deepEqual(hung, { type: 'down', reason: 'timeout after 50 ms' });
     assert.equal(hits, before + 1);
   } finally {
     await server.close();
   }
+  const refused = await fetchStubStatus(server.url, { timeoutMs: 1000 });
+  assert.deepEqual(refused, { type: 'down', reason: 'ECONNREFUSED' });
 });
 
 test('parses repeated spaces and tabs inside a line', () => {
@@ -150,4 +158,46 @@ test('parses repeated spaces and tabs inside a line', () => {
   assert.equal(parsed.sample.active, 4);
   assert.equal(parsed.sample.requests, 9);
   assert.equal(parsed.sample.waiting, 3);
+});
+
+test('ordered fetches reach one origin one at a time and keep the URL order', async () => {
+  const urls = ['http://127.0.0.1/a', 'http://127.0.0.1:81/a', 'http://127.0.0.1/b'];
+  const run = async (ordered) => {
+    const active = new Map();
+    let peak = 0;
+    const results = await fetchAllStatus(urls, {
+      timeoutMs: 1000,
+      fetchImpl: async (url) => {
+        const { origin } = new URL(url);
+        active.set(origin, (active.get(origin) ?? 0) + 1);
+        peak = Math.max(peak, active.get(origin));
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        active.set(origin, active.get(origin) - 1);
+        return new Response(OFFICIAL);
+      },
+    }, { ordered });
+    assert.deepEqual(results.map((item) => item.url), urls);
+    return peak;
+  };
+  assert.equal(await run(true), 1);
+  assert.equal(await run(false), 2);
+});
+
+test('a gap that closes on a recheck is not a drop, and one that stays is', async () => {
+  const url = 'http://127.0.0.1/nginx_status';
+  const at = (accepts, handled) => ({ type: 'ok', url, sample: { accepts, handled, requests: accepts } });
+  const lastGood = { accepts: 10, handled: 8, requests: 10 };
+  const run = async (first, answers, { min = 1, base = lastGood } = {}) => {
+    let fetches = 0;
+    const result = await recheckDropped(first, base, min, async () => answers[fetches++]);
+    return [result.sample?.handled ?? result.type, fetches];
+  };
+  assert.deepEqual(await run(at(20, 17), [at(22, 20)]), [20, 1]);
+  assert.deepEqual(await run(at(20, 17), [at(22, 19), at(24, 21)]), [21, 2]);
+  assert.deepEqual(await run(at(20, 18), []), [18, 0]);
+  assert.deepEqual(await run(at(20, 17), [{ type: 'down' }]), [17, 1]);
+  assert.deepEqual(await run(at(5, 4), []), [4, 0]);
+  assert.deepEqual(await run(at(20, 17), [], { min: 0 }), [17, 0]);
+  assert.deepEqual(await run(at(20, 17), [], { base: null }), [17, 0]);
+  assert.deepEqual(await run({ type: 'down', url }, []), ['down', 0]);
 });

@@ -6,6 +6,13 @@ function sha256(value) {
   return createHash('sha256').update(value).digest();
 }
 
+export function parseLimit(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const num = Number(value);
+  if (!Number.isInteger(num) || num <= 0) return null;
+  return num;
+}
+
 export function authorizeStatus({ host, token, authorization }) {
   if (!token) return isLoopbackHost(host);
   // Hash both sides so timingSafeEqual always sees equal-length digests.
@@ -23,7 +30,7 @@ function sendJson(res, statusCode, body) {
   res.end(payload);
 }
 
-export function createStatusServer({ host, token, readHistory }) {
+export function createStatusServer({ host, token, readHistory, isHealthy = () => true }) {
   return http.createServer(async (req, res) => {
     let url;
     try {
@@ -39,7 +46,8 @@ export function createStatusServer({ host, token, readHistory }) {
     }
 
     if (url.pathname === '/healthz') {
-      sendJson(res, 200, { ok: true });
+      const ok = isHealthy();
+      sendJson(res, ok ? 200 : 503, { ok });
       return;
     }
 
@@ -59,7 +67,10 @@ export function createStatusServer({ host, token, readHistory }) {
     }
 
     try {
-      sendJson(res, 200, await readHistory());
+      const history = await readHistory();
+      const limit = parseLimit(url.searchParams.get('limit'));
+      const payload = limit !== null && Array.isArray(history) ? history.slice(0, limit) : history;
+      sendJson(res, 200, payload);
     } catch {
       console.error('status history is unreadable');
       sendJson(res, 500, { error: 'unavailable' });

@@ -28,19 +28,28 @@ pm2-monitor의 기본 스케줄은 `America/New_York`의 평일 업무 시간입
 
 스케줄마다 런타임은 다음을 합니다.
 
-- `stub_status`를 가져옵니다. 가져오기 실패, 리다이렉트, 200이 아닌 응답, 시간 초과, 너무 큰 본문은 다운 알림입니다. 200이지만 `stub_status`가 아닌 본문은 잘못된 페이지 알림입니다. 다음 정상 샘플은 그 조건의 복구 알림입니다.
+- `stub_status`를 가져옵니다. 가져오기 실패, 리다이렉트, 200이 아닌 응답, 시간 초과, 너무 큰 본문은 다운 알림입니다. 알림에는 `HTTP 403`, `ECONNREFUSED`, 시간 초과 같은 원인이 들어갑니다. 200이지만 `stub_status`가 아닌 본문은 잘못된 페이지 알림입니다. 다음 정상 샘플은 그 조건의 복구 알림입니다.
 - 이전 정상 샘플과 카운터를 비교합니다. 카운터가 뒤로 가면 NGINX가 재시작된 것입니다. 그 샘플을 새 기준점으로 삼고 재시작을 알립니다.
-- 한 구간에서 수락한 연결이 처리한 연결보다 `DROPPED_CONNECTIONS_MIN` 이상 많으면 알립니다.
-- 활성 연결 또는 대기 연결이 운영자가 정한 한계를 넘으면 알립니다. 둘 다 기본값은 꺼짐입니다. 쓸모 있는 숫자는 `worker_processes`와 `worker_connections`에 달려 있습니다.
+- 한 구간에서 수락한 연결이 처리한 연결보다 `DROPPED_CONNECTIONS_MIN` 이상 많으면 알립니다. 바쁜 NGINX는 연결을 수락으로 센 다음 잠시 뒤에 처리로 세므로, 알리기 전에 페이지를 다시 읽습니다.
+- 활성, 대기, reading, writing 연결이 운영자가 정한 한계를 넘으면 알립니다. 네 가지 모두 기본값은 꺼짐입니다. 쓸모 있는 숫자는 `worker_processes`와 `worker_connections`에 달려 있습니다.
 - 설정했다면 프로브 URL을 한 번 요청하고, 리다이렉트, 전송 오류, 허용 범위 밖의 상태이면 알립니다. 리다이렉트는 상태 코드가 기본값 `200-399` 안에 있어도 실패입니다.
+- 설정했다면 그 프로브가 느리거나 인증서 만료가 가까울 때 알립니다. 인증서 알림은 하루에 최대 한 번 반복합니다.
+- 설정했다면 초당 요청 수가 최대값 이상이거나 최소값보다 작을 때 알립니다.
 - 설정했다면 `nginx -t`를 실행하고 마스터 pid 파일을 읽습니다. 둘 다 기본값은 꺼짐이라 root 없이 돌 수 있습니다.
-- 샘플을 로컬 이력 파일에 추가하고, 그 파일을 루프백에서 제공합니다.
+- 이전 사이클이 아직 도는 동안 다음 사이클이 오면 건너뛴 것으로 셉니다. 건너뛴 횟수가 `SKIPPED_CYCLES_MIN`에 닿으면, 그다음에 끝나는 사이클이 `lag`를 알립니다. 기본값은 1이고 `0`이면 꺼집니다. 건너뛴 사이클 자체는 Slack을 호출하지 않습니다.
+- 샘플을 로컬 이력 파일에 추가하고, 그 파일을 루프백에서 제공합니다. 스냅샷에는 건너뛴 사이클 수, 아직 큐에 있는 Slack 메시지 수, 열린 조건도 들어갑니다.
 
-계속 참인 조건은 반복 알림을 줄입니다. 복구되면 그 제한을 지워서, 다음 사건은 바로 알립니다. 재시작은 조건이 아니라 사건이므로 매번 알립니다.
+계속 참인 조건은 반복 알림을 줄입니다. 복구되면 그 제한을 지워서, 다음 사건은 바로 알립니다. 재시작은 조건이 아니라 사건이므로 매번 알립니다. pid 검사가 켜져 있으면 pid 변경은 두 번째 메시지로 보내지 않고 카운터 재시작 메시지에 덧붙입니다.
+
+상태 조건과 프로브는 정상 샘플이 `RECOVER_AFTER_SAMPLES`번 연속된 뒤에만 복구됩니다. 기본값은 3입니다. 그래서 임계값 근처를 오가는 값은 알림을 한 번 보내고, 반복은 억제 간격을 따르며, 값이 안정된 뒤 복구를 한 번 보냅니다. 첫 정상 샘플에서 바로 복구하려면 `1`로 둡니다. `nginx -t`, pid 파일 알림, `lag`는 항상 첫 정상 샘플에서 복구됩니다.
+
+기본값에서는 실패 샘플 하나로도 알립니다. `ALERT_AFTER_SAMPLES=2`로 두면 1분짜리 순간 장애를 무시합니다. 가져오기 실패, 연결 임계값, 프로브는 나쁜 샘플이 두 번 연속될 때만 알립니다. 버려진 연결과 재시작은 항상 바로 알립니다. 복구 메시지에는 조건이 열려 있던 시간이 들어갑니다.
+
+모니터를 재시작하면, 마지막 스냅샷이 한 시간 이내일 때 이력 파일에서 이어갑니다. 그 사이에 일어난 복구나 NGINX 재시작도 알립니다. 아직 참인 조건은 한 번 더 전송됩니다.
 
 Slack이 사건 메시지 전송을 거절하거나 시간 초과가 나면 알림을 메모리에 두고 다음 사이클에 다시 보냅니다. 원래 시각을 유지하고 `delivered late at` 줄을 덧붙입니다. 그 사이클에 조건이 아직 참이면 새 알림이 큐의 알림을 대신하고 새 시각을 씁니다. 재시작은 합치지 않으며, 대상별로 최대 10개까지 전달을 기다립니다. 전송이 한 번 실패하면 그 사이클의 나머지 전송도 기다리므로, Slack에 닿지 않아도 샘플링이 느려지지 않습니다. 실패한 복구 메시지는 큐에 넣지 않습니다. 다음 정상 사이클이 복구 메시지를 새로 보내고, 그보다 먼저 조건이 다시 생기면 새 사건은 반복 억제 시간을 기다리지 않고 알립니다. 큐는 프로세스가 재시작되면 사라집니다.
 
-한 사이클을 마치면 NGINX가 다운이어도 프로세스는 성공으로 끝냅니다. 다운은 Slack 알림이지, 프로세스 실패가 아닙니다. 알리려는 조건 때문에 systemd가 재시작을 반복하지 않게 하려는 목적입니다. `RUN_ONCE=true`는 스모크 테스트용 1회 실행입니다.
+한 사이클을 마치면 NGINX가 다운이어도 프로세스는 성공으로 끝냅니다. 다운은 Slack 알림이지, 프로세스 실패가 아닙니다. 알리려는 조건 때문에 systemd가 재시작을 반복하지 않게 하려는 목적입니다. `RUN_ONCE=true`는 스모크 테스트용 1회 실행입니다. `SIGINT`나 `SIGTERM`을 받으면 cron 스케줄을 멈추고, 실행 중인 사이클을 최대 30초 기다린 뒤 상태 서버를 닫고 정상 종료합니다.
 
 ## 요구 사항
 
@@ -93,14 +102,31 @@ Reading: 0 Writing: 1 Waiting: 2
 SLACK_WEBHOOK_URL=https://hooks.slack.com/services/YOUR/WEBHOOK/URL
 ```
 
+모든 메시지는 `[nginx]`와 `MONITOR_NAME`으로 시작하므로 여러 호스트가 한 채널을 써도 구분됩니다. 기본값은 호스트 이름입니다.
+
+`ACTIVE_CONNECTIONS_THRESHOLD=2,800`처럼 쓸 수 없는 값은 기본값으로 대체됩니다. 시작 로그가 그 변수 이름을 경고하고 적용된 임계값을 보여줍니다.
+
 연결 한계는 NGINX 설정에서 나옵니다. 워커 4개와 `worker_connections 1024`이면 용량은 4096입니다. 활성 연결 경고의 시작점으로 용량의 약 70퍼센트를 쓸 수 있습니다.
 
 ```env
 ACTIVE_CONNECTIONS_THRESHOLD=2800
 WAITING_CONNECTIONS_THRESHOLD=2000
+READING_CONNECTIONS_THRESHOLD=0
+WRITING_CONNECTIONS_THRESHOLD=0
 ```
 
-임계값 `0`은 그 알림을 끕니다. 연결 하나가 버려지는 것만으로도 시끄럽다면 `DROPPED_CONNECTIONS_MIN`을 올립니다.
+임계값 `0`은 그 알림을 끕니다. 연결 하나가 버려지는 것만으로도 시끄럽다면 `DROPPED_CONNECTIONS_MIN`을 올립니다. `SKIPPED_CYCLES_MIN=0`이면 사이클이 겹친 알림을 끕니다.
+
+루프백으로 특정 가상 호스트를 확인하려면 `PROBE_HOST`에 이름을 적습니다. 요청은 그대로 `PROBE_URL`의 주소로 가고, 인증서는 그 이름으로 검증합니다.
+
+```env
+PROBE_URL=https://127.0.0.1/health
+PROBE_HOST=www.example.com
+PROBE_SLOW_MS=2000
+CERT_WARN_DAYS=14
+```
+
+`SUMMARY_SCHEDULE=0 9 * * *`로 두면 매일 아침 최근 24시간 요약을 이력 파일에서 만들어 보냅니다. 요약이 오지 않으면 모니터나 웹훅이 고장 난 것입니다.
 
 조용한 시간대가 의도된 경우에만 스케줄을 좁힙니다.
 
@@ -114,18 +140,27 @@ CRON_TIMEZONE=America/New_York
 | 변수 | 기본값 | 설명 |
 | --- | --- | --- |
 | `SLACK_WEBHOOK_URL` | 필수 | Slack Incoming Webhook URL. |
+| `MONITOR_NAME` | 호스트 이름 | 모든 Slack 메시지에 표시할 이름. |
 | `STATUS_URL` | `http://127.0.0.1/nginx_status` | `stub_status` URL. |
 | `STATUS_URLS` | 비어 있음 | 추가 `stub_status` URL. 쉼표로 구분합니다. |
 | `ALLOW_REMOTE_STATUS` | `false` | 루프백이 아닌 상태 URL을 허용합니다. |
 | `STATUS_TIMEOUT_MS` | `5000` | 상태 페이지 요청 시간 제한. `0`이나 2147483647보다 큰 값은 기본값을 씁니다. |
 | `CRON_SCHEDULE` | `* * * * *` | 다섯 필드 node-cron 스케줄. 초 필드는 거절합니다. |
 | `CRON_TIMEZONE` | `UTC` | 스케줄에 쓰는 시간대. 알림 시각은 UTC입니다. |
+| `SKIPPED_CYCLES_MIN` | `1` | 이후 사이클이 이 횟수 이상 건너뛴 것을 보면 알립니다. `0`이면 꺼집니다. |
 | `ACTIVE_CONNECTIONS_THRESHOLD` | `0` | 활성 연결 알림. `0`이면 꺼집니다. |
 | `WAITING_CONNECTIONS_THRESHOLD` | `0` | 대기 연결 알림. `0`이면 꺼집니다. |
+| `READING_CONNECTIONS_THRESHOLD` | `0` | reading 연결 알림. `0`이면 꺼집니다. |
+| `WRITING_CONNECTIONS_THRESHOLD` | `0` | writing 연결 알림. `0`이면 꺼집니다. |
 | `DROPPED_CONNECTIONS_MIN` | `1` | 한 구간에서 버려진 연결의 최소 개수. `0`이면 꺼집니다. |
-| `REQUEST_STALL_ENABLED` | `false` | 요청 카운터가 모니터 자신의 요청만큼만 움직이면 알립니다. |
+| `REQUEST_STALL_ENABLED` | `false` | 그 origin에 대한 모니터 자신의 요청만큼만 요청 카운터가 움직이면 알립니다. |
 | `REQUEST_STALL_WINDOWS` | `5` | 정체 알림에 필요한 연속된 조용한 정상 샘플 수. |
+| `REQUEST_RATE_MAX` | `0` | 초당 요청 수가 이 값 이상이면 알립니다. `0`이면 꺼집니다. |
+| `REQUEST_RATE_MIN` | `0` | 초당 요청 수가 이 값보다 작으면 알립니다. `0`이면 꺼집니다. |
 | `PROBE_URL` | 비어 있음 | NGINX를 통해 요청할 URL. |
+| `PROBE_HOST` | 비어 있음 | 프로브의 `Host` 헤더와 TLS 서버 이름. 포트를 붙일 수 있는 호스트 이름. |
+| `PROBE_SLOW_MS` | `0` | 프로브가 이 시간 이상 걸리면 알립니다. `0`이면 꺼집니다. |
+| `CERT_WARN_DAYS` | `0` | `https` 프로브의 인증서가 이 일수 안에 만료되면 알립니다. `0`이면 꺼집니다. |
 | `PROBE_TIMEOUT_MS` | `5000` | 프로브 시간 제한. 상태 페이지 시간 제한과 같은 범위입니다. |
 | `ALLOW_REMOTE_PROBE` | `false` | 루프백이 아닌 프로브 URL을 허용합니다. |
 | `PROBE_ACCEPTED_STATUSES` | `200-399` | 허용 프로브 상태. 목록 또는 양 끝 포함 범위. |
@@ -133,7 +168,10 @@ CRON_TIMEZONE=America/New_York
 | `NGINX_BIN` | `nginx` | `nginx -t`에 쓸 실행 파일. |
 | `NGINX_PID_FILE` | 비어 있음 | 마스터 pid 파일. 흔히 `/run/nginx.pid`. |
 | `THROTTLE_DURATION_MS` | `900000` | 같은 조건의 반복 알림 최소 간격. |
+| `ALERT_AFTER_SAMPLES` | `1` | 가져오기 실패, 연결 임계값, 프로브가 알리기 전에 필요한 연속 실패 샘플 수. 1 이상의 정수. |
+| `RECOVER_AFTER_SAMPLES` | `3` | 상태 조건이나 프로브가 복구되기 전에 필요한 연속 정상 샘플 수. 1 이상의 정수. |
 | `SLACK_TIMEOUT_MS` | `10000` | Slack 요청 시간 제한. 상태 페이지 시간 제한과 같은 범위입니다. |
+| `SUMMARY_SCHEDULE` | 비어 있음 | 24시간 요약을 보낼 다섯 필드 cron 스케줄. `CRON_TIMEZONE` 기준입니다. |
 | `RUN_ONCE` | `false` | 한 사이클만 실행하고 종료합니다. |
 | `WEB_ENABLED` | `true` | 상태 HTTP 엔드포인트를 켭니다. |
 | `HOST` | `127.0.0.1` | 상태 엔드포인트 바인드 주소. |
@@ -151,12 +189,13 @@ GET /healthz
 GET /status
 ```
 
-`/healthz`는 `{ "ok": true }`만 반환하고 NGINX 정보는 주지 않습니다. `/status`는 이력 파일을 반환합니다.
+`/healthz`는 `{ "ok": true }`만 반환하고 NGINX 정보는 주지 않습니다. 사이클이 5분 넘게 돌고 있거나 마지막 사이클이 실패했으면(예: 이력 파일을 쓸 수 없을 때) 503을 반환합니다. 외부 점검을 여기에 연결하면 모니터 자신의 고장을 알 수 있습니다. `/status`는 이력 파일을 반환합니다. 선택 사항인 `limit` 쿼리 매개변수(예: `GET /status?limit=10`)를 주면 최신 N개의 스냅샷만 반환합니다.
 
 기본 바인드는 `127.0.0.1:3032`입니다. pm2-monitor와 포트를 하나 비워 둔 값입니다. 이 루프백 바인드에서 `STATUS_TOKEN`이 비어 있으면 로컬 호출을 허용합니다. `HOST`가 그 외의 값이면 `STATUS_TOKEN`을 설정하기 전까지 `/status`는 닫혀 있습니다.
 
 ```bash
 curl -H "Authorization: Bearer $STATUS_TOKEN" http://127.0.0.1:3032/status
+curl -H "Authorization: Bearer $STATUS_TOKEN" http://127.0.0.1:3032/status?limit=10
 ```
 
 토큰은 `Authorization` 헤더로만 받습니다.
@@ -180,7 +219,18 @@ npm start
 
 `npm start`는 `node nginx-monitor.js`를 실행합니다. PM2가 필요하지 않습니다. `npm test`는 `node --test`를 쓰며 Slack이나 NGINX를 호출하지 않습니다.
 
-문서에 적은 감독 프로세스는 systemd입니다. 예시 유닛은 `Restart=on-failure`, 권한 없는 사용자, `NoNewPrivileges=true`를 씁니다. NGINX가 다운된 것이 프로세스의 실패 종료가 되면 안 됩니다.
+문서에 적은 감독 프로세스는 systemd입니다. 저장소가 `/opt/nginx-monitor`에 있을 때:
+
+```bash
+sudo useradd --system --shell /usr/sbin/nologin nginx-monitor
+cd /opt/nginx-monitor && sudo npm ci --omit=dev
+sudo cp .env.example .env
+sudo chmod 600 .env   # 그다음 SLACK_WEBHOOK_URL을 설정합니다
+sudo cp examples/nginx-monitor.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now nginx-monitor
+```
+
+예시 유닛은 `Restart=on-failure`와 권한 없는 사용자를 쓰고, 이력 파일을 쓰는 `/var/lib/nginx-monitor`를 뺀 파일 시스템을 읽기 전용으로 둡니다. `nginx -t`는 NGINX 로그와 키를 열기 위해 보통 root가 필요하므로, 이 유닛에서는 `NGINX_TEST_ENABLED`를 꺼 둡니다. NGINX가 다운된 것이 프로세스의 실패 종료가 되면 안 됩니다.
 
 이미 PM2를 쓰는 호스트에서는 선택적 ecosystem 파일이 같은 Node 프로세스를 `nginx-monitor`라는 이름으로 감독할 수 있습니다.
 
@@ -189,7 +239,8 @@ npm start
 - Slack 웹훅은 git, 로그, Slack 메시지 본문에 넣지 않습니다.
 - `stub_status`는 localhost에만 엽니다. 허용 플래그가 없으면 모니터는 루프백이 아닌 상태 URL과 프로브 URL을 거절합니다.
 - 상태 페이지 요청과 프로브는 리다이렉트를 따라가지 않습니다.
-- 이력 파일에는 개수, 차이, 프로브 상태 코드, 검사 불리언, 알고 있는 마스터 pid를 저장합니다. 요청 URI, 클라이언트 주소, 명령 출력, 웹훅은 저장하지 않습니다.
+- Slack, 로그, 이력 파일에는 프로브 URL을 쿼리 없이 표시합니다. 상태 URL은 그대로 표시되므로 비밀 값을 넣지 않습니다.
+- 이력 파일에는 개수, 차이, 프로브 상태 코드와 걸린 시간과 인증서 만료 시각, 검사 불리언, 알고 있는 마스터 pid, 건너뛴 사이클 수, 큐에 남은 Slack 수, 대상과 종류로 된 열린 조건을 저장합니다. 요청 URI, 클라이언트 주소, 명령 출력, 알림 문구, 웹훅은 저장하지 않습니다.
 - 모니터는 NGINX를 리로드하거나 재시작하지 않습니다.
 - 프로세스는 상태 페이지를 읽을 수 있는 권한 없는 사용자로 실행합니다.
 

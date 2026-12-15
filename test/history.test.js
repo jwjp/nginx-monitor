@@ -1,4 +1,4 @@
-import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import assert from 'node:assert/strict';
@@ -22,6 +22,24 @@ test('replaces the history file from a temporary file in the same directory', as
     assert.deepEqual(stored.map((item) => item.timestamp), ['new', 'old']);
     const names = await readdir(dir);
     assert.deepEqual(names, ['status-history.json']);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a failed write leaves no temporary file behind', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'nginx-monitor-'));
+  try {
+    await assert.rejects(writeHistory(path.join(dir, 'h.json'), { timestamp: 'a' }, 2, {
+      readFile,
+      rename,
+      unlink,
+      writeFile: async (file) => {
+        await writeFile(file, 'partial');
+        throw Object.assign(new Error('no space'), { code: 'ENOSPC' });
+      },
+    }), { code: 'ENOSPC' });
+    assert.deepEqual(await readdir(dir), []);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
