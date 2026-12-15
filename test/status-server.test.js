@@ -50,6 +50,7 @@ test('authorizes loopback without a token and rejects the other token cases', as
     host: '0.0.0.0',
     token: '',
     readHistory: async () => history,
+    isHealthy: () => false,
   });
   const tokenServer = createStatusServer({
     host: '0.0.0.0',
@@ -65,6 +66,9 @@ test('authorizes loopback without a token and rejects the other token cases', as
     assert.equal(health.status, 200);
     assert.deepEqual(JSON.parse(health.body), { ok: true });
     assert.equal(health.headers['cache-control'], 'no-store');
+    const sick = await request(closedPort, '/healthz');
+    assert.equal(sick.status, 503);
+    assert.deepEqual(JSON.parse(sick.body), { ok: false });
 
     const post = await request(openPort, '/healthz', { method: 'POST' });
     assert.equal(post.status, 404);

@@ -44,6 +44,7 @@ src/probe.js              # optional HTTP probe
 src/nginx-cmd.js          # optional nginx -t and pid-file read
 src/slack.js              # webhook payload and throttle
 src/history.js            # status snapshot file
+src/restore.js            # state rebuilt from the history file at startup
 src/status-server.js      # GET /healthz and GET /status
 test/*.test.js            # node:test, no live NGINX and no live Slack
 examples/nginx-stub-status.conf
@@ -58,7 +59,7 @@ Alert decisions, `stub_status` parsing, URL checks, throttle transitions, and to
 ## Cycle
 
 1. Validate configuration. On failure, log a short message and exit 1. Do not start the timer.
-2. Unless `RUN_ONCE` is set, start the status server when `WEB_ENABLED` is true.
+2. Unless `RUN_ONCE` is set, restore state from the history file, then start the status server when `WEB_ENABLED` is true. `RUN_ONCE` is a smoke test and starts without earlier state.
 3. Take one sample immediately, then schedule the cycle.
 4. A cycle fetches every status URL, updates deltas, optionally probes, optionally runs `nginx -t`, optionally reads the pid file, decides alerts, sends Slack, and appends one history snapshot. If a cycle is still running when the next one is due, count a skip and return without fetching. The skip is reported by the next cycle that runs.
 5. A finished cycle is success even when NGINX is down. Exit 1 only for invalid configuration, an uncaught exception, or a `RUN_ONCE` cycle that throws. `RUN_ONCE` still exits 0 when the cycle completes and alerts were sent.
@@ -86,7 +87,7 @@ Parse these three facts and nothing else:
 
 Accept extra whitespace: blank lines, leading and trailing spaces, and repeated spaces or tabs inside a line. Reject any other body as `bad_status_page`, which is a different alert from `down`.
 
-The first good sample for a URL is a baseline. It produces no dropped-connection or stall alert. Later samples use integer deltas against the previous good sample and the elapsed seconds.
+The first good sample for a URL is a baseline, unless startup restored one. It produces no dropped-connection or stall alert. Later samples use integer deltas against the previous good sample and the elapsed seconds.
 
 If any cumulative counter moves backward, or the new accepts value is less than the previous one, NGINX restarted or the counters reset. Emit `restart`, store the new sample as the baseline, and do not treat the jump as dropped connections.
 
@@ -94,7 +95,9 @@ If any cumulative counter moves backward, or the new accepts value is less than 
 
 Alert `active` when the threshold is greater than 0 and `active >= threshold`. Alert `waiting`, `reading`, and `writing` the same way. A threshold of 0 disables that alert. The first good sample can raise these gauge alerts.
 
-`REQUEST_STALL_ENABLED` defaults to false. NGINX counts every request it serves, including the monitor's own `stub_status` fetches and probe, so a request delta of 0 never happens on a polled host. For each status URL, the monitor's own requests per cycle are the status fetches whose origin (scheme, host, and port) matches that URL, plus 1 when `PROBE_URL` has the same origin. A good sample is quiet when its request delta is at most that number times the cycles since the previous good sample. When the feature is true, alert only after `REQUEST_STALL_WINDOWS` consecutive quiet good samples, and only after this process has already seen a busy sample whose request delta is above that number. A `down` or `bad_status_page` sample breaks the consecutive run. A quiet site must not alert at startup. Two status URLs on one origin still share a counter. A fetch to a different origin does not increase this URL's quiet budget.
+`REQUEST_STALL_ENABLED` defaults to false. NGINX counts every request it serves, including the monitor's own `stub_status` fetches and probe, so a request delta of 0 never happens on a polled host. For each status URL, the monitor's own requests per cycle are the status fetches whose origin (scheme, host, and port) matches that URL, plus 1 when `PROBE_URL` has the same origin. A good sample is quiet when its request delta is at most that number times the cycles since the previous good sample. When the feature is true, alert only after `REQUEST_STALL_WINDOWS` consecutive quiet good samples, and only after this process has already seen a busy sample whose request delta is above that number. A `down` or `bad_status_page` sample breaks the consecutive run. A quiet site must not alert at startup. Two status URLs on one origin still share a counter. A fetch to a different origin does not increase this URL's quiet budget. While the feature is on, status URLs on one origin are fetched one after another, because parallel fetches arrive in any order and the number of own requests between two samples would vary.
+
+At startup, restore from snapshots at most one hour old: the newest good counts of each configured URL as its baseline, the number of failed cycles after it, the newest master pid, and the open conditions of the newest snapshot. Skip a condition whose URL or check is no longer configured. Do not restore the throttle, so a condition that is still true posts once more after a monitor restart. A missing, old, or unreadable history file starts without state and does not stop the process.
 
 `SKIPPED_CYCLES_MIN` defaults to 1. When a later cycle finds at least that many skipped cycles since the previous completed cycle, emit `lag` with target `nginx-monitor`. The next completed cycle that sees zero skips emits the recovery. `0` disables the alert. The skipped cycle itself does not send, because sending from it would stack another Slack timeout on the cycle that is still running.
 
@@ -106,7 +109,7 @@ Track each status URL independently. `STATUS_URL` is required. `STATUS_URLS` add
 
 `NGINX_TEST_ENABLED` defaults to false. When true, run `execFile(NGINX_BIN, ["-t"])` with an argument array and a timeout. Never use a shell string. Success is exit code 0. `nginx -t` writes "syntax is ok" to stderr on success. Ignore stderr on success. On failure, a Slack message may include stderr trimmed to 300 characters. The history file stores only `ok: false`.
 
-`NGINX_PID_FILE` empty means the pid check is off. When set, read the file and accept a single integer. A change from the previous pid emits `restart`. When a status URL emits a counter `restart` in the same cycle, the pid change is appended to that restart reason and does not post separately, because both describe one NGINX restart. A missing or malformed file emits one configuration alert. Do not signal the process.
+`NGINX_PID_FILE` empty means the pid check is off. When set, read the file and accept a single integer. A change from the previous pid emits `restart`. When a status URL emits a counter `restart` in the same cycle, the pid change is appended to that restart reason and does not post separately, because both describe one NGINX restart. For the same reason, counter restarts of status URLs on one origin in one cycle post one message that names the other paths. A missing or malformed file emits one configuration alert. Do not signal the process.
 
 ## URL guard
 
@@ -130,6 +133,10 @@ Throttle key is `${target}::${kind}`. While a condition remains true, skip a sen
 
 `RECOVER_AFTER_SAMPLES` defaults to 3. A `stub_status` condition (`down`, `bad_status_page`, `dropped`, the four gauges, and `stall`) or the probe recovers only after that many consecutive samples in which it is false. A sample in which it is true again restarts the count, and while the condition stays open its repeats are throttled. Without this, a value that flaps around a threshold sends an incident and a recovery every cycle, because each recovery clears the throttle. A switch between `down` and `bad_status_page` is not a recovery and is not held. `config_test`, the pid-file alert, and `lag` recover on the first good sample. If a recovery post fails and the condition is reopened, the next false sample sends the recovery again without a new hold.
 
+`ALERT_AFTER_SAMPLES` defaults to 1. `down`, `bad_status_page`, the four gauges, and the probe alert only after that many consecutive samples in which they are true. `down` and `bad_status_page` share one count. A failed fetch ends every gauge count. A condition that is already open does not wait again. `dropped`, `restart`, `stall`, `config_test`, the pid-file alert, and `lag` ignore this setting: the first two are events that do not repeat, and `stall` has its own window.
+
+A recovery message ends with how long the condition was open, measured from the alerting sample to the recovering one.
+
 Kinds are `down`, `bad_status_page`, `dropped`, `active`, `waiting`, `reading`, `writing`, `stall`, `probe`, `config_test`, `restart`, and `lag`. Use a stable target label derived from the URL, not from response data. `lag` uses the fixed target `nginx-monitor`.
 
 Slack failure is logged with its HTTP status or network error code, never the webhook, and does not crash the cycle. The history snapshot still records the sample.
@@ -141,14 +148,14 @@ A failed incident post is queued in memory and retried on the next cycle, oldest
 Match the pm2-monitor authorization behavior. Reimplement it here. Do not import pm2-monitor as a dependency.
 
 - Bind `HOST` and `PORT`. Default `127.0.0.1` and `3032`.
-- `GET /healthz` returns `{ "ok": true }` with no NGINX data and no token check.
+- `GET /healthz` returns `{ "ok": true }` with no NGINX data and no token check. It returns 503 and `{ "ok": false }` when the running cycle started more than five minutes ago or the last cycle threw, for example because the history file cannot be written. NGINX being down does not change it.
 - `GET /status` returns the history JSON. An optional `limit` query parameter (positive integer) returns only the newest `limit` snapshots; an absent, zero, or invalid limit returns the full history.
 - An empty `STATUS_TOKEN` authorizes `/status` only when `HOST` is `127.0.0.1`, `::1`, or `localhost`. Any other host with an empty token answers 401 for `/status`.
 - A configured token is compared as `Authorization: Bearer <token>` only. Hash both the header value and the expected value with SHA-256, then compare the digests with `timingSafeEqual`. Do not accept the token in a query string, a cookie, or a custom header.
 - Other methods and paths answer 404.
 - Responses set `Cache-Control: no-store`.
 - Write history to a temporary file in the same directory, then rename it over `STATUS_LOG_FILE`. Remove the temporary file when the write or the rename fails. Store the JSON without indentation, because the whole file is rewritten every cycle. Keep at most `MAX_HISTORY` snapshots, newest first.
-- A history snapshot contains the timestamp, per-URL counts, the elapsed seconds since the previous good sample (`null` on the first baseline), deltas, probe outcome booleans and status codes, config-test and pid-check booleans, the master pid when known, the skipped-cycle count since the previous completed cycle, the number of Slack messages still queued, and the open conditions as `{ target, kind }` pairs. It does not contain the webhook, the token, response bodies, stderr, alert reasons, request URIs, or client addresses.
+- A history snapshot contains the timestamp, per-URL counts, the elapsed seconds since the previous good sample (`null` on the first baseline), deltas, probe outcome booleans and status codes, config-test and pid-check booleans, the master pid when known, the skipped-cycle count since the previous completed cycle, the number of Slack messages still queued, and the open conditions as `{ target, kind, since }` entries. It does not contain the webhook, the token, response bodies, stderr, alert reasons, request URIs, or client addresses.
 
 ## Configuration parsing
 
@@ -186,6 +193,10 @@ Cover at least:
 - A snapshot records open conditions, the undelivered count, and skipped cycles, without the webhook or alert text.
 - Stall detection stays quiet before the first busy sample and when the feature is disabled, treats the monitor's own requests as quiet, and restarts the consecutive count after a `down` sample.
 - A `down` reason names its cause, a probe label has no query, a Slack failure is described without the webhook, a replaced configuration value warns by name, and a failed history write leaves no temporary file.
+- Incident confirmation: one failed sample does not alert when `ALERT_AFTER_SAMPLES` is 2, `down` and `bad_status_page` share the count, and `dropped` does not wait.
+- Restore: baseline, missed cycles, pid, and open conditions come back, disabled checks do not, and old or malformed snapshots are ignored.
+- `/healthz` fails for a stuck cycle and for a cycle that threw.
+- Restarts on one origin merge, and ordered fetches reach one origin one at a time.
 
 Do not add a test that calls `hooks.slack.com`.
 

@@ -1,7 +1,7 @@
 import http from 'node:http';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { diffSamples, fetchStubStatus, parseStubStatus } from '../src/stub-status.js';
+import { diffSamples, fetchAllStatus, fetchStubStatus, parseStubStatus } from '../src/stub-status.js';
 
 const OFFICIAL = `Active connections: 291
 server accepts handled requests
@@ -152,4 +152,27 @@ test('parses repeated spaces and tabs inside a line', () => {
   assert.equal(parsed.sample.active, 4);
   assert.equal(parsed.sample.requests, 9);
   assert.equal(parsed.sample.waiting, 3);
+});
+
+test('ordered fetches reach one origin one at a time and keep the URL order', async () => {
+  const urls = ['http://127.0.0.1/a', 'http://127.0.0.1:81/a', 'http://127.0.0.1/b'];
+  const run = async (ordered) => {
+    const active = new Map();
+    let peak = 0;
+    const results = await fetchAllStatus(urls, {
+      timeoutMs: 1000,
+      fetchImpl: async (url) => {
+        const { origin } = new URL(url);
+        active.set(origin, (active.get(origin) ?? 0) + 1);
+        peak = Math.max(peak, active.get(origin));
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        active.set(origin, active.get(origin) - 1);
+        return new Response(OFFICIAL);
+      },
+    }, { ordered });
+    assert.deepEqual(results.map((item) => item.url), urls);
+    return peak;
+  };
+  assert.equal(await run(true), 1);
+  assert.equal(await run(false), 2);
 });
