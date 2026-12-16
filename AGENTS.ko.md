@@ -55,7 +55,7 @@ examples/nginx-monitor.service
 examples/ecosystem.config.cjs
 ```
 
-`package.json`은 애플리케이션 매니페스트입니다. `"private": true`, `"type": "module"`, `"engines.node": ">=22"`. 의존성은 `dotenv`와 `node-cron`만 둡니다. Node 22만으로 되는 일에 의존성을 더하지 않습니다. `npm start`는 `node nginx-monitor.js`입니다. `npm test`는 `node --test`입니다. 진입 파일과 `src`의 문법을 검사하는 `check` 스크립트를 둡니다. `package.json`과 GitHub Actions가 생기면 npm과 GitHub Actions용 Dependabot을 추가합니다.
+`package.json`은 애플리케이션 매니페스트입니다. `"private": true`, `"type": "module"`, `"engines.node": ">=22"`. 의존성은 `dotenv`와 `node-cron`만 둡니다. Node 22만으로 되는 일에 의존성을 더하지 않습니다. `npm start`는 `node nginx-monitor.js`입니다. `npm test`는 `node --test`입니다. `npm run test:slack`은 `node nginx-monitor.js --test-slack`입니다. 진입 파일과 `src`의 문법을 검사하는 `check` 스크립트를 둡니다. `package.json`과 GitHub Actions가 생기면 npm과 GitHub Actions용 Dependabot을 추가합니다.
 
 알림 판단, `stub_status` 파싱, URL 검사, 반복 억제 전이, 토큰 비교는 단위 테스트가 있는 순수 함수입니다. 네트워크, 프로세스, 파일 시스템 호출은 얇은 래퍼에 둡니다.
 
@@ -65,7 +65,7 @@ examples/ecosystem.config.cjs
 2. `RUN_ONCE`가 아니면 이력 파일에서 상태를 복원한 뒤, `WEB_ENABLED`가 참일 때 상태 서버를 시작합니다. `RUN_ONCE`는 스모크 테스트이므로 이전 상태 없이 시작합니다.
 3. 샘플을 즉시 한 번 받은 다음 사이클을 예약합니다.
 4. 한 사이클은 모든 상태 URL을 가져오고, 차이를 계산하고, 필요하면 프로브와 `nginx -t`와 pid 파일을 확인하고, 알림을 결정하고, Slack을 보내고, 이력 스냅샷을 하나 추가합니다. 다음 사이클이 올 때 이전 사이클이 아직 돌고 있으면 건너뛴 횟수만 올리고 가져오기는 하지 않습니다. 그 건너뜀은 다음에 실제로 끝난 사이클이 알립니다.
-5. 사이클이 끝나면 NGINX가 다운이어도 성공입니다. 1로 끝나는 경우는 잘못된 설정, 잡히지 않은 예외, 예외를 던진 `RUN_ONCE` 사이클뿐입니다. 알림을 보냈더라도 사이클이 끝나면 `RUN_ONCE`는 0으로 끝납니다.
+5. 사이클이 끝나면 NGINX가 다운이어도 성공입니다. 1로 끝나는 경우는 잘못된 설정, 잡히지 않은 예외, 예외를 던진 `RUN_ONCE` 사이클, 실패한 `--test-slack`뿐입니다. 알림을 보냈더라도 사이클이 끝나면 `RUN_ONCE`는 0으로 끝납니다.
 6. `SIGINT`나 `SIGTERM`을 받으면 cron 타이머를 멈추고, 실행 중인 사이클을 최대 30초 기다린 뒤, 상태 서버를 닫고 0으로 종료합니다. 그 시간이 지나도 사이클이 돌고 있으면 종료를 막지 않습니다. 핸들러는 첫 샘플 전에 등록합니다. 그 샘플 도중 시그널이 오면 샘플을 기다리고, cron 타이머는 시작하지 않습니다.
 7. 스케줄, 시간대, 상태 URL, 켜진 선택 검사를 로그로 남깁니다. 모니터 이름, 적용된 임계값, 기본값으로 대체된 설정마다 경고 한 줄도 남깁니다. 웹훅, 상태 토큰, URL의 userinfo는 로그에 남기지 않습니다.
 
@@ -118,9 +118,9 @@ Reading: 6 Writing: 179 Waiting: 106
 
 `CERT_WARN_DAYS`의 기본값은 0이고, 0이면 꺼집니다. `https` 프로브에서 제공된 인증서의 남은 기간이 그 일수보다 짧으면 `cert`를 알립니다. 반복은 하루에 최대 한 번입니다. 인증서를 받지 못한 프로브는 조건을 그대로 두며, 만료된 인증서는 이미 프로브 실패입니다.
 
-`NGINX_TEST_ENABLED`의 기본값은 거짓입니다. 참이면 인자 배열과 시간 제한으로 `execFile(NGINX_BIN, ["-t"])`를 실행합니다. 셸 문자열은 쓰지 않습니다. 성공은 종료 코드 0입니다. `nginx -t`는 성공해도 stderr에 "syntax is ok"를 씁니다. 성공 시의 stderr는 무시합니다. 실패하면 Slack 메시지에 stderr를 300자까지 넣을 수 있습니다. 이력 파일에는 `ok: false`만 저장합니다.
+`NGINX_TEST_ENABLED`의 기본값은 거짓입니다. 참이면 인자 배열과 시간 제한으로 `execFile(NGINX_BIN, ["-t"])`를 실행합니다. 셸 문자열은 쓰지 않습니다. 성공은 종료 코드 0입니다. `nginx -t`는 성공해도 stderr에 "syntax is ok"를 씁니다. 성공 시의 stderr는 무시합니다. 실패하면 Slack 메시지에 stderr를 300자까지 넣을 수 있습니다. 다른 줄이 남는 경우 `[warn]`, `[notice]`, `[info]` 줄은 뺍니다. stderr가 없으면 시간 초과, `ENOENT` 같은 오류 코드, 종료 코드 중 하나를 적습니다. 이력 파일에는 `ok: false`만 저장합니다.
 
-`NGINX_PID_FILE`이 비어 있으면 pid 검사는 꺼져 있습니다. 설정되면 파일을 읽고 정수 하나만 받습니다. 이전 pid와 달라지면 `restart`를 냅니다. 같은 사이클에 상태 URL이 카운터 `restart`를 내면, pid 변경은 그 restart 사유 뒤에 붙고 따로 전송하지 않습니다. 둘 다 같은 NGINX 재시작을 말하기 때문입니다. 같은 이유로, 한 사이클에서 같은 origin의 상태 URL들이 낸 카운터 재시작은 다른 경로를 함께 적은 메시지 하나로 보냅니다. 파일이 없거나 형식이 잘못되면 설정 알림을 한 번 냅니다. 프로세스에 시그널을 보내지 않습니다.
+`NGINX_PID_FILE`이 비어 있으면 pid 검사는 꺼져 있습니다. 설정되면 파일을 읽고 정수 하나만 받습니다. 이전 pid와 달라지면 `restart`를 냅니다. 같은 사이클에 상태 URL이 카운터 `restart`를 내면, pid 변경은 그 restart 사유 뒤에 붙고 따로 전송하지 않습니다. 둘 다 같은 NGINX 재시작을 말하기 때문입니다. 같은 이유로, 한 사이클에서 같은 origin의 상태 URL들이 낸 카운터 재시작은 다른 경로를 함께 적은 메시지 하나로 보냅니다. 파일이 없거나 읽을 수 없거나 형식이 잘못되면 원인을 적은 설정 알림을 한 번 냅니다. 프로세스에 시그널을 보내지 않습니다.
 
 ## URL 가드
 
@@ -148,9 +148,11 @@ Reading: 6 Writing: 179 Waiting: 106
 
 복구 메시지 끝에는 조건이 열려 있던 시간을 적습니다. 알림을 낸 샘플부터 복구한 샘플까지입니다.
 
-종류는 `down`, `bad_status_page`, `dropped`, `active`, `waiting`, `reading`, `writing`, `stall`, `rate_high`, `rate_low`, `probe`, `slow`, `cert`, `config_test`, `restart`, `lag`, `summary`입니다. 대상 라벨은 응답 내용이 아니라 URL에서 안정적으로 만듭니다. `lag`와 `summary`의 대상은 고정된 `nginx-monitor`입니다.
+종류는 `down`, `bad_status_page`, `dropped`, `active`, `waiting`, `reading`, `writing`, `stall`, `rate_high`, `rate_low`, `probe`, `slow`, `cert`, `config_test`, `restart`, `lag`, `summary`, `test`입니다. 대상 라벨은 응답 내용이 아니라 URL에서 안정적으로 만듭니다. `lag`, `summary`, `test`의 대상은 고정된 `nginx-monitor`입니다.
 
 `SUMMARY_SCHEDULE`은 기본값이 비어 있고, 비어 있으면 요약은 꺼집니다. 설정하면 `CRON_TIMEZONE` 기준의 다섯 필드 cron 식입니다. 이 스케줄은 요약을 보낼 때가 되었다는 표시만 하고, 다음 사이클이 알림과 같은 큐로 억제 없이 보냅니다. 이력 파일에서 만들며 최근 24시간의 샘플, 최대 활성 연결, 요청, 버려진 연결, 재시작, 프로브 결과, 건너뛴 사이클, 열린 조건을 담습니다. 요약이 오지 않으면 모니터나 웹훅이 고장 났다는 뜻입니다. `RUN_ONCE`는 이 스케줄을 무시합니다.
+
+`--test-slack`은 설정을 검증하고 종류가 `test`인 메시지를 하나 보낸 뒤 0으로 종료합니다. 설정이 잘못되었거나 전송이 실패하면 1로 종료합니다. NGINX와 이력 파일은 읽지 않습니다. 정상인 호스트는 아무것도 보내지 않으므로, 운영자는 이 방법으로 웹훅을 확인합니다.
 
 Slack 전송 실패는 HTTP 상태나 네트워크 오류 코드와 함께 로그로 남기고(웹훅은 남기지 않습니다) 사이클을 중단하지 않습니다. 이력 스냅샷은 그 샘플을 그대로 기록합니다.
 
@@ -214,6 +216,8 @@ pm2-monitor의 인가 동작을 따릅니다. 여기서 다시 구현합니다. 
 - 프로브가 `PROBE_HOST`를 보내고, 그 이름으로 인증서를 검증하고, 만료 시각을 알려주는지. 응답이 없는 동안 `slow`가 열린 채로 있는지, `cert`가 하루에 한 번 반복되는지.
 - 때가 된 요약이 한 번 전송되고, 전송 실패 뒤에도 살아남고, 최근 24시간만 세는지.
 - 다시 확인했을 때 사라지는 accepts와 handled의 차이는 알리지 않고, 남아 있는 차이는 알리는지.
+- `nginx -t` 실패가 원인을 말하고 경고 줄에 가려지지 않는지. pid 파일 알림이 원인을 말하는지.
+- `--test-slack`이 메시지를 하나 보내고, 실패를 웹훅 없이 설명하는지.
 - `start`가 상태 확인을 제공하고, 읽을 수 없는 이력 파일에도 시작하고, 사이클과 요약 스케줄을 멈추는지.
 
 `hooks.slack.com`을 호출하는 테스트는 넣지 않습니다.

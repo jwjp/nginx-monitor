@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { testSlack } from '../nginx-monitor.js';
 import {
   MAX_QUEUED_RESTARTS,
   describeSlackError,
@@ -183,4 +184,26 @@ test('an alert with its own repeat interval waits for the longer one', () => {
   const first = gateAlert({}, event, 0, 900_000);
   assert.equal(gateAlert(first.sent, event, 900_000, 900_000).send, false);
   assert.equal(gateAlert(first.sent, event, 86_400_000, 900_000).send, true);
+});
+
+test('the Slack test sends one message and reports a failure without the webhook', async (t) => {
+  const errors = [];
+  t.mock.method(console, 'log', () => {});
+  t.mock.method(console, 'error', (line) => errors.push(line));
+  const env = { SLACK_WEBHOOK_URL: 'https://hooks.slack.com/services/T/B/SECRET', MONITOR_NAME: 'web-1' };
+  const posts = [];
+  const respond = (status) => async (url, options) => {
+    posts.push(JSON.parse(options.body).text);
+    return new Response('', { status });
+  };
+  assert.equal(await testSlack(env, { fetchImpl: respond(200), now: 0 }), true);
+  assert.equal(posts.length, 1);
+  assert.match(posts[0], /^\[nginx\] web-1 nginx-monitor test\n1970-01-01T00:00:00\.000Z\n/);
+
+  assert.equal(await testSlack(env, { fetchImpl: respond(404) }), false);
+  assert.equal(await testSlack({}, { fetchImpl: respond(200) }), false);
+  assert.equal(posts.length, 2);
+  assert.equal(errors[0], 'slack test failed: HTTP 404');
+  assert.match(errors[1], /SLACK_WEBHOOK_URL/);
+  assert.equal(errors.join().includes('SECRET'), false);
 });

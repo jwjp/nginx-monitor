@@ -248,9 +248,10 @@ test('a pid change is folded into the counter restart of the same cycle', () => 
 });
 
 test('a missing pid file alerts once until it is readable, and a new pid is a restart', () => {
-  const missing = decidePid(initialPidState(), { ok: false });
+  const missing = decidePid(initialPidState(), { ok: false, reason: 'pid file cannot be read: EACCES' });
   assert.equal(missing.events[0].kind, 'config_test');
   assert.equal(missing.events[0].once, true);
+  assert.equal(missing.events[0].reason, 'pid file cannot be read: EACCES');
   assert.equal(missing.pidCheckOk, false);
 
   const stillMissing = decidePid(missing.state, { ok: false });

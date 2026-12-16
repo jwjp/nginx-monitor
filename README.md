@@ -35,7 +35,7 @@ On each scheduled cycle the runtime:
 - Optionally requests one probe URL and alerts on a redirect, a transport error, or a status outside the accepted set. A redirect fails even when its status is inside the default `200-399`.
 - Optionally alerts when that probe is slow, or when its certificate is close to expiry. The certificate alert repeats at most once a day.
 - Optionally alerts when requests per second rise above a maximum or fall below a minimum.
-- Optionally runs `nginx -t` and reads the master pid file. Both stay off unless configured, so the process can run without root.
+- Optionally runs `nginx -t` and reads the master pid file. Both stay off unless configured, so the process can run without root. A failure alert names the cause, such as the `[emerg]` line or `ENOENT`.
 - Counts a skip when a new cycle is due while the previous one is still running. The next cycle that finishes alerts `lag` once the skipped count reaches `SKIPPED_CYCLES_MIN`. The default is 1, and `0` turns it off. The skipped cycle does not itself call Slack.
 - Appends the sample to a local history file and serves that file on loopback. Each snapshot also records how many cycles were skipped, how many Slack messages are still queued, and which conditions are open.
 
@@ -103,6 +103,12 @@ SLACK_WEBHOOK_URL=https://hooks.slack.com/services/YOUR/WEBHOOK/URL
 ```
 
 Every message starts with `[nginx]` and `MONITOR_NAME`, so several hosts can share one channel. The default is the host name.
+
+A healthy NGINX sends nothing. To check the webhook before the first incident, send one test message. It exits 1 if Slack does not accept it:
+
+```bash
+npm run test:slack
+```
 
 A value the monitor cannot use, such as `ACTIVE_CONNECTIONS_THRESHOLD=2,800`, falls back to the default. The startup log warns about it by name and lists the thresholds in effect.
 
@@ -226,6 +232,7 @@ sudo useradd --system --shell /usr/sbin/nologin nginx-monitor
 cd /opt/nginx-monitor && sudo npm ci --omit=dev
 sudo cp .env.example .env
 sudo chmod 600 .env   # then set SLACK_WEBHOOK_URL
+sudo npm run test:slack
 sudo cp examples/nginx-monitor.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now nginx-monitor
 ```

@@ -35,7 +35,7 @@ pm2-monitor의 기본 스케줄은 `America/New_York`의 평일 업무 시간입
 - 설정했다면 프로브 URL을 한 번 요청하고, 리다이렉트, 전송 오류, 허용 범위 밖의 상태이면 알립니다. 리다이렉트는 상태 코드가 기본값 `200-399` 안에 있어도 실패입니다.
 - 설정했다면 그 프로브가 느리거나 인증서 만료가 가까울 때 알립니다. 인증서 알림은 하루에 최대 한 번 반복합니다.
 - 설정했다면 초당 요청 수가 최대값 이상이거나 최소값보다 작을 때 알립니다.
-- 설정했다면 `nginx -t`를 실행하고 마스터 pid 파일을 읽습니다. 둘 다 기본값은 꺼짐이라 root 없이 돌 수 있습니다.
+- 설정했다면 `nginx -t`를 실행하고 마스터 pid 파일을 읽습니다. 둘 다 기본값은 꺼짐이라 root 없이 돌 수 있습니다. 실패 알림에는 `[emerg]` 줄이나 `ENOENT` 같은 원인을 적습니다.
 - 이전 사이클이 아직 도는 동안 다음 사이클이 오면 건너뛴 것으로 셉니다. 건너뛴 횟수가 `SKIPPED_CYCLES_MIN`에 닿으면, 그다음에 끝나는 사이클이 `lag`를 알립니다. 기본값은 1이고 `0`이면 꺼집니다. 건너뛴 사이클 자체는 Slack을 호출하지 않습니다.
 - 샘플을 로컬 이력 파일에 추가하고, 그 파일을 루프백에서 제공합니다. 스냅샷에는 건너뛴 사이클 수, 아직 큐에 있는 Slack 메시지 수, 열린 조건도 들어갑니다.
 
@@ -103,6 +103,12 @@ SLACK_WEBHOOK_URL=https://hooks.slack.com/services/YOUR/WEBHOOK/URL
 ```
 
 모든 메시지는 `[nginx]`와 `MONITOR_NAME`으로 시작하므로 여러 호스트가 한 채널을 써도 구분됩니다. 기본값은 호스트 이름입니다.
+
+NGINX가 정상이면 아무 메시지도 보내지 않습니다. 첫 사건이 나기 전에 웹훅을 확인하려면 테스트 메시지를 하나 보냅니다. Slack이 받지 않으면 1로 종료합니다.
+
+```bash
+npm run test:slack
+```
 
 `ACTIVE_CONNECTIONS_THRESHOLD=2,800`처럼 쓸 수 없는 값은 기본값으로 대체됩니다. 시작 로그가 그 변수 이름을 경고하고 적용된 임계값을 보여줍니다.
 
@@ -226,6 +232,7 @@ sudo useradd --system --shell /usr/sbin/nologin nginx-monitor
 cd /opt/nginx-monitor && sudo npm ci --omit=dev
 sudo cp .env.example .env
 sudo chmod 600 .env   # 그다음 SLACK_WEBHOOK_URL을 설정합니다
+sudo npm run test:slack
 sudo cp examples/nginx-monitor.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now nginx-monitor
 ```
