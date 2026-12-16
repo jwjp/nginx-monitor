@@ -458,6 +458,29 @@ export async function start(env = process.env, signalOptions = {}) {
   return { ...state, unregister };
 }
 
+// A healthy NGINX sends nothing, so this is the way to check the webhook
+// before the first incident. It does not read NGINX or the history file.
+export async function testSlack(env = process.env, { fetchImpl, now = Date.now() } = {}) {
+  try {
+    const config = loadConfig(env);
+    const text = formatAlert({
+      target: 'nginx-monitor',
+      kind: 'test',
+      at: now,
+      reason: 'the webhook works; alerts from this monitor will arrive here',
+    }, now, config.monitorName);
+    await sendSlack(config.slackWebhookUrl, text, { timeoutMs: config.slackTimeoutMs, fetchImpl })
+      .catch((error) => {
+        throw new Error(`slack test failed: ${describeSlackError(error, config.slackTimeoutMs)}`);
+      });
+    console.log('slack test message sent');
+    return true;
+  } catch (error) {
+    console.error(error.message);
+    return false;
+  }
+}
+
 function invokedDirectly() {
   const entry = fileURLToPath(import.meta.url);
   return Boolean(process.argv[1]) && path.resolve(process.argv[1]) === path.resolve(entry);
@@ -466,8 +489,12 @@ function invokedDirectly() {
 if (invokedDirectly()) {
   // dotenv 18 reads DOTENV_OVERRIDE from the environment unless this is set.
   dotenv.config({ quiet: true, override: false });
-  start().catch((error) => {
-    console.error(error.message);
-    process.exit(1);
-  });
+  if (process.argv.includes('--test-slack')) {
+    if (!await testSlack()) process.exitCode = 1;
+  } else {
+    start().catch((error) => {
+      console.error(error.message);
+      process.exit(1);
+    });
+  }
 }

@@ -280,7 +280,7 @@ export function decideConfigTest(open, result) {
     open,
     !result.ok,
     { scope: 'nginx-test', kind: 'config_test', target: 'nginx' },
-    result.stderr ? `nginx -t failed: ${result.stderr}` : 'nginx -t failed',
+    `nginx -t failed: ${result.reason}`,
     'nginx -t passed',
   );
 }
@@ -295,7 +295,7 @@ export function decidePid(state, result) {
     state.open,
     !result.ok,
     { ...base, kind: 'config_test', once: true },
-    'pid file is missing or malformed',
+    result.reason,
     'pid file is readable',
   );
   if (!result.ok) return { state: { pid: state.pid, open }, pidCheckOk: false, masterPid: null, events };

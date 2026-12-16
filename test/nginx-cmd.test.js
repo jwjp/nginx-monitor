@@ -15,7 +15,7 @@ test('reads a single pid and rejects other file contents', async () => {
   try {
     await writeFile(file, '99\n');
     assert.deepEqual(await readPidFile(file), { ok: true, pid: 99 });
-    assert.equal((await readPidFile(path.join(dir, 'missing.pid'))).ok, false);
+    assert.deepEqual(await readPidFile(path.join(dir, 'missing.pid')), { ok: false, reason: 'pid file cannot be read: ENOENT' });
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -39,6 +39,22 @@ test('runs nginx -t with an argument array and trims stderr on failure', async (
     },
   });
   assert.equal(failed.ok, false);
-  assert.equal(failed.stderr.length, 300);
-  assert.equal(failed.stderr.startsWith('bad directive'), true);
+  assert.equal(failed.reason.length, 300);
+  assert.equal(failed.reason.startsWith('bad directive'), true);
+});
+
+test('an nginx -t failure names its cause and skips the warnings before it', async () => {
+  const reason = async (fields) => {
+    const execFileImpl = async () => { throw Object.assign(new Error('failed'), fields); };
+    return (await runNginxTest('nginx', { timeoutMs: 50, execFileImpl })).reason;
+  };
+  const warning = 'nginx: [warn] conflicting server name "a" on 0.0.0.0:80, ignored\n';
+  const emerg = 'nginx: [emerg] unknown directive "x" in /etc/nginx/nginx.conf:3';
+  assert.equal(await reason({ code: 1, stderr: warning.repeat(9) + emerg }), emerg);
+  assert.equal(await reason({ code: 1, stderr: warning }), warning.trim());
+  assert.equal(await reason({ killed: true, code: null, stderr: '' }), 'timeout after 50 ms');
+  assert.equal(await reason({ code: 1, stderr: '' }), 'exit code 1');
+  // The real execFile, so the error has the shape that Node gives it.
+  const missing = await runNginxTest('nginx-monitor-no-such-binary');
+  assert.deepEqual(missing, { ok: false, reason: 'ENOENT' });
 });

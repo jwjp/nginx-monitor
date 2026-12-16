@@ -11,6 +11,7 @@
   "scripts": {
     "start": "node nginx-monitor.js",
     "test": "node --test",
+    "test:slack": "node nginx-monitor.js --test-slack",
     "check": "node -e \"const fs = require('node:fs'); const { execFileSync } = require('node:child_process'); for (const file of ['nginx-monitor.js', ...fs.readdirSync('src').filter((name) => name.endsWith('.js')).map((name) => 'src/' + name)]) execFileSync(process.execPath, ['--check', file], { stdio: 'inherit' })\""
   },
   "dependencies": {

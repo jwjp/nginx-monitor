@@ -55,7 +55,7 @@ examples/nginx-monitor.service
 examples/ecosystem.config.cjs
 ```
 
-`package.json` is an application manifest, `"private": true`, `"type": "module"`, `"engines.node": ">=22"`. Dependencies are `dotenv` and `node-cron` only, until a task cannot be done with Node 22 itself. `npm start` is `node nginx-monitor.js`. `npm test` is `node --test`. Add a `check` script that syntax-checks the entry file and `src`. Add Dependabot for npm and GitHub Actions when those files exist.
+`package.json` is an application manifest, `"private": true`, `"type": "module"`, `"engines.node": ">=22"`. Dependencies are `dotenv` and `node-cron` only, until a task cannot be done with Node 22 itself. `npm start` is `node nginx-monitor.js`. `npm test` is `node --test`. `npm run test:slack` is `node nginx-monitor.js --test-slack`. Add a `check` script that syntax-checks the entry file and `src`. Add Dependabot for npm and GitHub Actions when those files exist.
 
 Alert decisions, `stub_status` parsing, URL checks, throttle transitions, and token comparison are pure functions with unit tests. Network, process, and filesystem calls stay in thin wrappers.
 
@@ -65,7 +65,7 @@ Alert decisions, `stub_status` parsing, URL checks, throttle transitions, and to
 2. Unless `RUN_ONCE` is set, restore state from the history file, then start the status server when `WEB_ENABLED` is true. `RUN_ONCE` is a smoke test and starts without earlier state.
 3. Take one sample immediately, then schedule the cycle.
 4. A cycle fetches every status URL, updates deltas, optionally probes, optionally runs `nginx -t`, optionally reads the pid file, decides alerts, sends Slack, and appends one history snapshot. If a cycle is still running when the next one is due, count a skip and return without fetching. The skip is reported by the next cycle that runs.
-5. A finished cycle is success even when NGINX is down. Exit 1 only for invalid configuration, an uncaught exception, or a `RUN_ONCE` cycle that throws. `RUN_ONCE` still exits 0 when the cycle completes and alerts were sent.
+5. A finished cycle is success even when NGINX is down. Exit 1 only for invalid configuration, an uncaught exception, a `RUN_ONCE` cycle that throws, or a failed `--test-slack`. `RUN_ONCE` still exits 0 when the cycle completes and alerts were sent.
 6. On `SIGINT` or `SIGTERM`, stop the cron timer, wait up to 30 seconds for any in-flight cycle to complete, close the status server, and exit 0. A cycle still running after that wait does not block exit. Register the handlers before the first sample. A signal during that sample waits for it, and the cron timer is never started.
 7. Log the schedule, time zone, status URLs, and which optional checks are enabled. Log the monitor name, the thresholds in effect, and one warning for each replaced configuration value. Never log the webhook, the status token, or a URL userinfo field.
 
@@ -118,9 +118,9 @@ Track each status URL independently. `STATUS_URL` is required. `STATUS_URLS` add
 
 `CERT_WARN_DAYS` defaults to 0, which disables it. With an `https` probe, alert `cert` when the served certificate expires in fewer days. It repeats at most once a day. A probe that received no certificate leaves the condition as it is, and an expired certificate already fails the probe.
 
-`NGINX_TEST_ENABLED` defaults to false. When true, run `execFile(NGINX_BIN, ["-t"])` with an argument array and a timeout. Never use a shell string. Success is exit code 0. `nginx -t` writes "syntax is ok" to stderr on success. Ignore stderr on success. On failure, a Slack message may include stderr trimmed to 300 characters. The history file stores only `ok: false`.
+`NGINX_TEST_ENABLED` defaults to false. When true, run `execFile(NGINX_BIN, ["-t"])` with an argument array and a timeout. Never use a shell string. Success is exit code 0. `nginx -t` writes "syntax is ok" to stderr on success. Ignore stderr on success. On failure, a Slack message may include stderr trimmed to 300 characters, without `[warn]`, `[notice]`, and `[info]` lines when another line remains. With no stderr, it names the timeout, the error code such as `ENOENT`, or the exit code. The history file stores only `ok: false`.
 
-`NGINX_PID_FILE` empty means the pid check is off. When set, read the file and accept a single integer. A change from the previous pid emits `restart`. When a status URL emits a counter `restart` in the same cycle, the pid change is appended to that restart reason and does not post separately, because both describe one NGINX restart. For the same reason, counter restarts of status URLs on one origin in one cycle post one message that names the other paths. A missing or malformed file emits one configuration alert. Do not signal the process.
+`NGINX_PID_FILE` empty means the pid check is off. When set, read the file and accept a single integer. A change from the previous pid emits `restart`. When a status URL emits a counter `restart` in the same cycle, the pid change is appended to that restart reason and does not post separately, because both describe one NGINX restart. For the same reason, counter restarts of status URLs on one origin in one cycle post one message that names the other paths. A missing, unreadable, or malformed file emits one configuration alert that names the cause. Do not signal the process.
 
 ## URL guard
 
@@ -148,9 +148,11 @@ Throttle key is `${target}::${kind}`. While a condition remains true, skip a sen
 
 A recovery message ends with how long the condition was open, measured from the alerting sample to the recovering one.
 
-Kinds are `down`, `bad_status_page`, `dropped`, `active`, `waiting`, `reading`, `writing`, `stall`, `rate_high`, `rate_low`, `probe`, `slow`, `cert`, `config_test`, `restart`, `lag`, and `summary`. Use a stable target label derived from the URL, not from response data. `lag` and `summary` use the fixed target `nginx-monitor`.
+Kinds are `down`, `bad_status_page`, `dropped`, `active`, `waiting`, `reading`, `writing`, `stall`, `rate_high`, `rate_low`, `probe`, `slow`, `cert`, `config_test`, `restart`, `lag`, `summary`, and `test`. Use a stable target label derived from the URL, not from response data. `lag`, `summary`, and `test` use the fixed target `nginx-monitor`.
 
 `SUMMARY_SCHEDULE` is empty by default, which disables the summary. When set, it is a five-field cron expression in `CRON_TIMEZONE`. The schedule only marks a summary as due, and the next cycle sends it through the same queue as an alert, never throttled. It is built from the history file and covers the last 24 hours: samples, peak active connections, requests, drops, restarts, probe results, skipped cycles, and open conditions. A missing summary tells the operator that the monitor or its webhook is broken. `RUN_ONCE` ignores the schedule.
+
+`--test-slack` validates the configuration, posts one message of kind `test`, and exits 0, or 1 when the configuration is invalid or the post fails. It reads neither NGINX nor the history file. A healthy host posts nothing, so this is how an operator checks the webhook.
 
 Slack failure is logged with its HTTP status or network error code, never the webhook, and does not crash the cycle. The history snapshot still records the sample.
 
@@ -214,6 +216,8 @@ Cover at least:
 - The probe sends `PROBE_HOST`, verifies the certificate against it, and reports the expiry. `slow` stays open while the probe gets no response, and `cert` repeats daily.
 - A due summary is sent once, survives a failed post, and counts only the last 24 hours.
 - A gap between accepts and handled that closes on a recheck does not alert, and one that stays does.
+- An `nginx -t` failure names its cause and is not hidden behind warnings. A pid-file alert names its cause.
+- `--test-slack` sends one message and reports a failure without the webhook.
 - `start` serves health, survives an unreadable history file, and stops the cycle and summary schedules.
 
 Do not add a test that calls `hooks.slack.com`.
