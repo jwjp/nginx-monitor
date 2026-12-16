@@ -17,11 +17,12 @@ const docker = (...args) => promisify(execFile)('docker', args);
 const dir = await mkdtemp(path.join(tmpdir(), 'nginx-monitor-integration-'));
 const posts = [];
 
-const ctx = createContext(loadConfig({
+const connect = (name, env = {}) => createContext(loadConfig({
   SLACK_WEBHOOK_URL: 'https://hooks.slack.com/services/T/B/X',
   STATUS_URL: statusUrl,
-  STATUS_LOG_FILE: path.join(dir, 'status-history.json'),
+  STATUS_LOG_FILE: path.join(dir, `${name}.json`),
   RECOVER_AFTER_SAMPLES: '1',
+  ...env,
 }), {
   fetchImpl: async (url, options) => {
     if (!String(url).startsWith('https://hooks.slack.com/')) return fetch(url, options);
@@ -30,9 +31,11 @@ const ctx = createContext(loadConfig({
   },
 });
 
-async function cycle() {
+const ctx = connect('main');
+
+async function cycle(target = ctx) {
   posts.length = 0;
-  await runCycle(ctx);
+  await runCycle(target);
   return [...posts];
 }
 
@@ -68,6 +71,17 @@ try {
   await waitForStatus();
   assert.deepEqual(await cycle(), [], 'a healthy NGINX is quiet');
   assert.equal(ctx.urlStates.get(statusUrl).lastGood.writing, 1);
+
+  const stall = connect('stall', {
+    PROBE_URL: 'http://127.0.0.1:8080/',
+    REQUEST_STALL_ENABLED: 'true',
+    REQUEST_STALL_WINDOWS: '2',
+  });
+  await cycle(stall);
+  for (let i = 0; i < 5; i += 1) await (await fetch(statusUrl)).text();
+  assert.deepEqual(await cycle(stall), [], 'outside requests are traffic');
+  assert.deepEqual(await cycle(stall), []);
+  assert.deepEqual(await cycle(stall), ['stall'], 'a probe on another port is not traffic');
 
   await exhaustConnections();
   assert.deepEqual(await cycle(), ['dropped'], 'exhausted worker_connections are a drop');

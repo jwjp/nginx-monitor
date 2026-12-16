@@ -159,7 +159,7 @@ CRON_TIMEZONE=America/New_York
 | `READING_CONNECTIONS_THRESHOLD` | `0` | reading 연결 알림. `0`이면 꺼집니다. |
 | `WRITING_CONNECTIONS_THRESHOLD` | `0` | writing 연결 알림. `0`이면 꺼집니다. |
 | `DROPPED_CONNECTIONS_MIN` | `1` | 한 구간에서 버려진 연결의 최소 개수. `0`이면 꺼집니다. |
-| `REQUEST_STALL_ENABLED` | `false` | 그 origin에 대한 모니터 자신의 요청만큼만 요청 카운터가 움직이면 알립니다. |
+| `REQUEST_STALL_ENABLED` | `false` | 모니터 자신의 조회와 프로브만큼만 요청 카운터가 움직이면 알립니다. |
 | `REQUEST_STALL_WINDOWS` | `5` | 정체 알림에 필요한 연속된 조용한 정상 샘플 수. |
 | `REQUEST_RATE_MAX` | `0` | 초당 요청 수가 이 값 이상이면 알립니다. `0`이면 꺼집니다. |
 | `REQUEST_RATE_MIN` | `0` | 초당 요청 수가 이 값보다 작으면 알립니다. `0`이면 꺼집니다. |

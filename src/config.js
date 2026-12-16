@@ -168,19 +168,25 @@ function readStatusUrls(env) {
   return urls;
 }
 
-// One NGINX shares a request counter across every fetch to the same origin.
-// A different origin has a different counter, so those fetches are not this URL's quiet budget.
+function counterHost(value) {
+  const { hostname: name } = new URL(value);
+  return isLoopbackHost(name) ? 'loopback' : name;
+}
+
+// Status URLs on one origin read one request counter. Another origin is assumed
+// to be another NGINX, because polling one NGINX twice has no use.
+// A probe often uses another port or scheme of the same NGINX, where the same
+// counter moves. Missing that request would make every sample look busy, so the
+// probe counts for its own origin, or else for every status URL on its host.
 export function ownRequestCounts(statusUrls, probeUrl) {
-  const perOrigin = new Map();
-  const add = (value) => {
-    const origin = new URL(value).origin;
-    perOrigin.set(origin, (perOrigin.get(origin) ?? 0) + 1);
-  };
-  for (const url of statusUrls) add(url);
-  if (probeUrl) add(probeUrl);
-  const byUrl = {};
-  for (const url of statusUrls) byUrl[url] = perOrigin.get(new URL(url).origin);
-  return byUrl;
+  const origin = (value) => new URL(value).origin;
+  const probeHasStatusUrl = probeUrl && statusUrls.some((url) => origin(url) === origin(probeUrl));
+  const key = probeHasStatusUrl ? origin : counterHost;
+  return Object.fromEntries(statusUrls.map((url) => {
+    const polls = statusUrls.filter((other) => origin(other) === origin(url)).length;
+    const probes = probeUrl && key(url) === key(probeUrl) ? 1 : 0;
+    return [url, polls + probes];
+  }));
 }
 
 // Five fields only: node-cron also accepts a seconds field, which would

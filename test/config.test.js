@@ -106,6 +106,12 @@ test('counts the monitor own requests per status origin', () => {
   );
   assert.equal(split['http://127.0.0.1/nginx_status'], 1);
   assert.equal(split['http://127.0.0.1:8080/nginx_status'], 2);
+
+  // Another scheme or port is usually the same NGINX and the same counter.
+  const status = 'http://127.0.0.1/nginx_status';
+  assert.equal(ownRequestCounts([status], 'https://127.0.0.1/health')[status], 2);
+  assert.equal(ownRequestCounts([status], 'https://localhost:8443/health')[status], 2);
+  assert.equal(ownRequestCounts([status], 'https://example.com/health')[status], 1);
   assert.equal(loadConfig(env()).readingConnectionsThreshold, 0);
   assert.equal(loadConfig(env()).writingConnectionsThreshold, 0);
   assert.equal(loadConfig(env()).skippedCyclesMin, 1);
