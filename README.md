@@ -159,7 +159,7 @@ CRON_TIMEZONE=America/New_York
 | `READING_CONNECTIONS_THRESHOLD` | `0` | Reading-connection alert. `0` disables it. |
 | `WRITING_CONNECTIONS_THRESHOLD` | `0` | Writing-connection alert. `0` disables it. |
 | `DROPPED_CONNECTIONS_MIN` | `1` | Minimum dropped connections in one interval. `0` disables it. |
-| `REQUEST_STALL_ENABLED` | `false` | Alert when only the monitor's own requests to that origin move the request counter. |
+| `REQUEST_STALL_ENABLED` | `false` | Alert when only the monitor's own polls and probe move the request counter. |
 | `REQUEST_STALL_WINDOWS` | `5` | Consecutive quiet good samples required for a stall alert. |
 | `REQUEST_RATE_MAX` | `0` | Alert at or above this many requests per second. `0` disables it. |
 | `REQUEST_RATE_MIN` | `0` | Alert below this many requests per second. `0` disables it. |
