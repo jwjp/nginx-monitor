@@ -16,6 +16,8 @@ function enabledUrlKinds(config) {
     ...(config.readingConnectionsThreshold > 0 ? ['reading'] : []),
     ...(config.writingConnectionsThreshold > 0 ? ['writing'] : []),
     ...(config.requestStallEnabled ? ['stall'] : []),
+    ...(config.capacity ? ['capacity'] : []),
+    ...(config.hourlyFactor ? ['hourly'] : []),
     ...(config.anomalyFactor > 1 ? ['rate_anomaly'] : []),
     ...(config.requestRateMax > 0 ? ['rate_high'] : []),
     ...(config.requestRateMin > 0 ? ['rate_low'] : []),

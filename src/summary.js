@@ -73,3 +73,89 @@ export function summarize(history, now) {
   lines.push(open.length === 0 ? 'open: none' : `open: ${open.map((item) => `${item.kind} ${item.target}`).join(', ')}`);
   return lines.join('\n');
 }
+
+const DAY = 86400000;
+
+export function addDaily(days, snapshot) {
+  const at = Date.parse(snapshot.timestamp);
+  const date = snapshot.timestamp.slice(0, 10);
+  const next = days.filter((d) => d?.date && Date.parse(d.date) > Date.parse(date) - 30 * DAY);
+  let day = next.find((d) => d.date === date);
+  const previous = next[0];
+  if (!day) {
+    day = { date, samples: 0, ok: 0, incidents: 0, recoveries: 0, recoveryMs: 0,
+      latency: {}, hours: [], since: previous?.since ?? null, last: previous?.last ?? null, transitions: [] };
+    next.unshift(day);
+  }
+  const healthy = snapshot.statuses.every((s) => s.state === 'ok')
+    && snapshot.probes.every((p) => p.ok);
+  day.samples++;
+  if (healthy) day.ok++;
+  const current = { at, healthy, active: snapshot.statuses.reduce((n, s) => n + (s.active ?? 0), 0) };
+  if (healthy && day.since != null) {
+    day.recoveries++;
+    day.recoveryMs += at - day.since;
+    day.since = null;
+  } else if (!healthy && day.since == null) {
+    day.incidents++;
+    day.since = at;
+  }
+  if (healthy !== (day.last?.healthy ?? true)) {
+    day.transitions.push({ before: day.last, after: current });
+    day.transitions = day.transitions.slice(-100);
+  }
+  day.last = current;
+  for (const probe of snapshot.probes) {
+    if (Number.isFinite(probe.durationMs)) {
+      const bucket = Math.round(probe.durationMs);
+      day.latency[bucket] = (day.latency[bucket] ?? 0) + 1;
+    }
+  }
+  for (const s of snapshot.statuses) {
+    if (!s.deltas || !(s.elapsedSeconds > 0) || snapshot.maintenance) continue;
+    const hour = new Date(at).getUTCHours();
+    let row = day.hours.find((r) => r.hour === hour && r.url === s.url);
+    if (!row) {
+      row = { hour, url: s.url, requests: 0, seconds: 0 };
+      day.hours.push(row);
+    }
+    row.requests += s.deltas.requests;
+    row.seconds += s.elapsedSeconds;
+  }
+  return next;
+}
+
+export function hourlyRates(days, at, urls) {
+  const today = new Date(at).toISOString().slice(0, 10);
+  const hour = new Date(at).getUTCHours();
+  const rates = {};
+  for (const url of urls) {
+    const rows = days.filter((d) => d.date < today && at - Date.parse(d.date) < 31 * DAY)
+      .flatMap((d) => d.hours).filter((r) => r.url === url && r.hour === hour);
+    if (rows.length >= 3) rates[url] = rows.reduce((n, r) => n + r.requests / r.seconds, 0) / rows.length;
+  }
+  return rates;
+}
+
+export function report(days, count, now) {
+  const today = Math.floor(now / DAY) * DAY;
+  const rows = days.filter((d) => Date.parse(d.date) <= today && Date.parse(d.date) > today - count * DAY);
+  const total = (key) => rows.reduce((sum, row) => sum + row[key], 0);
+  const histogram = new Map();
+  for (const row of rows) {
+    for (const [ms, n] of Object.entries(row.latency)) histogram.set(+ms, (histogram.get(+ms) ?? 0) + n);
+  }
+  const times = [...histogram].sort(([a], [b]) => a - b);
+  function percentile(p) {
+    let rank = Math.ceil(times.reduce((n, [, size]) => n + size, 0) * p);
+    for (const [ms, size] of times) if ((rank -= size) <= 0) return ms;
+    return null;
+  }
+  return {
+    days: count, samples: total('samples'),
+    availabilityPercent: total('samples') ? +(100 * total('ok') / total('samples')).toFixed(3) : null,
+    incidents: total('incidents'), recoveries: total('recoveries'),
+    mttrSeconds: total('recoveries') ? total('recoveryMs') / total('recoveries') / 1000 : null,
+    p50Ms: percentile(0.5), p95Ms: percentile(0.95), p99Ms: percentile(0.99),
+  };
+}

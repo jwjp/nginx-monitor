@@ -30,7 +30,9 @@ function sendJson(res, statusCode, body) {
   res.end(payload);
 }
 
-export function createStatusServer({ host, token, readHistory, isHealthy = () => true }) {
+export function createStatusServer({ host, token, readHistory, isHealthy = () => true, rateLimit = 0 }) {
+  const clients = new Map();
+  let reset = Date.now() + 60000;
   return http.createServer(async (req, res) => {
     let url;
     try {
@@ -51,6 +53,19 @@ export function createStatusServer({ host, token, readHistory, isHealthy = () =>
       return;
     }
 
+    if (rateLimit) {
+      if (Date.now() >= reset) {
+        clients.clear();
+        reset = Date.now() + 60000;
+      }
+      const ip = req.socket.remoteAddress;
+      const used = clients.get(ip) ?? 0;
+      if (used >= rateLimit || (!used && clients.size >= 4096)) {
+        res.setHeader('Retry-After', Math.ceil((reset - Date.now()) / 1000));
+        return sendJson(res, 429, { error: 'rate_limited' });
+      }
+      clients.set(ip, used + 1);
+    }
     const authorized = authorizeStatus({
       host,
       token,

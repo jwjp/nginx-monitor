@@ -9,3 +9,9 @@ status-history.json.*.tmp
 *.log
 logs/
 .DS_Store
+
+status-history.json.bak
+*.daily
+*.daily.*.tmp
+*.bak.*.tmp
+secrets/

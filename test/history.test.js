@@ -21,7 +21,7 @@ test('replaces the history file from a temporary file in the same directory', as
     const stored = JSON.parse(await readFile(file, 'utf8'));
     assert.deepEqual(stored.map((item) => item.timestamp), ['new', 'old']);
     const names = await readdir(dir);
-    assert.deepEqual(names, ['status-history.json']);
+    assert.deepEqual(names.sort(), ['status-history.json', 'status-history.json.bak']);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

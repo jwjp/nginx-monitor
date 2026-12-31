@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto';
+import { access, readFile, stat } from 'node:fs/promises';
+import { constants } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
@@ -17,12 +20,14 @@ import {
   initialPidState,
   initialUrlState,
 } from './src/decide.js';
-import { readHistoryFile, writeHistory } from './src/history.js';
+import { lockHistory, readHistoryFile, readSnapshots, writeHistory, writePrivateJson } from './src/history.js';
 import { extraProbeStates, restoreState } from './src/restore.js';
-import { readPidFile, runNginxTest } from './src/nginx-cmd.js';
-import { heartbeat } from './src/net.js';
+import { workerIds, readPidFile, runNginxTest } from './src/nginx-cmd.js';
+import { dnsMatches, heartbeat } from './src/net.js';
 import { fetchProbe } from './src/probe.js';
 import {
+  alertText,
+  decorateAlert,
   describeSlackError,
   formatAlert,
   gateAlert,
@@ -35,7 +40,7 @@ import {
 } from './src/slack.js';
 import { createStatusServer } from './src/status-server.js';
 import { fetchAllStatus, fetchStubStatus, recheckDropped } from './src/stub-status.js';
-import { summarize } from './src/summary.js';
+import { addDaily, hourlyRates, report, summarize } from './src/summary.js';
 
 export function createContext(config, overrides = {}) {
   return {
@@ -48,6 +53,11 @@ export function createContext(config, overrides = {}) {
     summaryDue: false,
     configTestOpen: false,
     pidState: initialPidState(),
+    checks: new Map(),
+    fingerprints: new Map(),
+    retryAt: 0,
+    stats: new Map(),
+    starts: new Map(),
     sent: {},
     undelivered: {},
     openedAt: {},
@@ -66,6 +76,7 @@ export function createContext(config, overrides = {}) {
 const PROBE_KINDS = ['probe', 'slow', 'cert'];
 
 function reopen(ctx, event) {
+  if (event.scope === 'check') ctx.checks.set(event.kind, event.target);
   if (event.scope === 'url') {
     ctx.urlStates.get(event.url).open[event.kind] = true;
   }
@@ -76,7 +87,7 @@ function reopen(ctx, event) {
 }
 
 export function openConditions(ctx) {
-  const open = [];
+  const open = Array.from(ctx.checks, ([kind, target]) => ({ kind, target }));
   const since = (item) => {
     const openedAt = ctx.openedAt[`${item.target}::${item.kind}`];
     return { ...item, since: openedAt === undefined ? null : new Date(openedAt).toISOString() };
@@ -103,6 +114,15 @@ export async function runCycle(ctx) {
     ctx.skippedCycles += 1;
     console.log('skipping cycle; previous cycle is still running');
     return;
+  }
+  if (ctx.reload) {
+    try {
+      reloadConfig(ctx, ctx.reload());
+      console.log('configuration reloaded');
+    } catch {
+      console.error('reload rejected, keeping existing configuration');
+    }
+    ctx.reload = null;
   }
   ctx.running = true;
   ctx.cycleStartedAt = ctx.now();
@@ -140,15 +160,64 @@ function trackOpenedAt(ctx, events) {
     } else if (event.recovery) {
       const openedAt = ctx.openedAt[key];
       if (openedAt !== undefined) event.reason += ` (open for ${formatDuration(event.at - openedAt)})`;
-    } else if (event.kind !== 'restart' && event.kind !== 'summary') {
+    } else if (!event.instant && event.kind !== 'restart' && event.kind !== 'summary') {
       ctx.openedAt[key] ??= event.at;
     }
   }
 }
 
+export function observeChange(ctx, events, target, kind, value, maintenance) {
+  const key = kind + ':' + target;
+  const prior = ctx.fingerprints.get(key);
+  ctx.fingerprints.set(key, value);
+  if (!maintenance && prior !== undefined && prior !== value) {
+    events.push({ scope: 'change', kind, target, instant: true, reason: kind.replaceAll('_', ' ') + ' detected' });
+  }
+}
+
+async function watchHost(ctx, events, pid, maintenance) {
+  const { config } = ctx;
+  const check = (kind, target, ok, reason) => {
+    if (maintenance) return;
+    if (!ok || ctx.checks.has(kind)) {
+      events.push({ scope: 'check', kind, target, recovery: ok, reason: ok ? 'check passed' : reason });
+    }
+    if (ok) ctx.checks.delete(kind);
+    else ctx.checks.set(kind, target);
+  };
+  if (config.dnsName) {
+    const ok = await dnsMatches(config.dnsName, config.dnsIps);
+    check('dns', 'dns', ok, 'lookup failed or unexpected DNS address');
+  }
+  if (config.configWatch) {
+    try {
+      const digest = createHash('sha256').update(await readFile(config.configWatch)).digest('hex');
+      observeChange(ctx, events, 'nginx-config', 'file_change', digest, maintenance);
+      check('config_read', 'nginx-config', true);
+    } catch {
+      check('config_read', 'nginx-config', false, 'watched configuration unreadable');
+    }
+  }
+  if (config.minWorkers && pid) {
+    try {
+      const workers = await workerIds(pid);
+      check('workers', 'nginx-workers', workers.length >= config.minWorkers, workers.length + ' workers');
+      observeChange(ctx, events, 'nginx-workers', 'worker_change', workers.join(','), maintenance);
+      return workers.length;
+    } catch {
+      check('workers', 'nginx-workers', false, 'worker list unavailable');
+    }
+  }
+  return null;
+}
+
 async function runCycleBody(ctx) {
   const at = ctx.now();
   const { config } = ctx;
+  const aggregate = (config.daily || config.hourlyFactor) && !config.runOnce;
+  const dailyFile = config.statusLogFile + '.daily';
+  const days = aggregate ? await readHistoryFile(dailyFile).catch(() => []) : [];
+  if (config.hourlyFactor) config.hourlyRates = hourlyRates(days, at, config.statusUrls);
   const maintenance = inMaintenance(config, at);
   const skipped = ctx.skippedCycles;
   ctx.skippedCycles = 0;
@@ -182,10 +251,14 @@ async function runCycleBody(ctx) {
   }
 
   const results = await Promise.all(config.probes.map(({ url, host }) => fetchProbe(url, {
+    expectedBody: config.expectedBody, expectedHeader: config.expectedHeader, expectedType: config.expectedType,
     timeoutMs: config.probeTimeoutMs, ranges: config.probeAcceptedStatuses, host,
   })));
   const probes = results.map((result, index) => {
     const { url, host, target } = config.probes[index];
+    if (config.trackCert && result.fingerprint) {
+      observeChange(ctx, events, target, 'certificate_change', result.fingerprint, maintenance);
+    }
     const settings = { ...config, probeUrl: url, probeHost: host, probeTarget: target };
     const state = ctx.extraProbes.get(target) ?? ctx;
     for (const [kind, decide] of [['probe', decideProbe], ['slow', decideSlow], ['cert', decideCert]]) {
@@ -223,9 +296,10 @@ async function runCycleBody(ctx) {
     events.push(...decided.events);
   }
 
+  const workers = await watchHost(ctx, events, masterPid, maintenance);
   if (ctx.summaryDue && !maintenance) {
     ctx.summaryDue = false;
-    const history = await readHistoryFile(config.statusLogFile, ctx.historyFs?.readFile).catch(() => []);
+    const history = await readSnapshots(config.statusLogFile, ctx.historyFs?.readFile).catch(() => []);
     events.push({
       scope: 'monitor',
       kind: 'summary',
@@ -237,71 +311,70 @@ async function runCycleBody(ctx) {
   const merged = maintenance ? [] : mergeRestarts(events);
   for (const event of merged) event.at ??= at;
   trackOpenedAt(ctx, merged);
+  for (const event of merged) {
+    const record = statuses.find((item) => item.url === event.target);
+    decorateAlert(ctx, event, at, record?.active ?? 0);
+  }
   if (Object.keys(ctx.undelivered).length) ctx.queueDirty = true;
   const ordered = maintenance ? [] : orderDeliveries(merged, ctx.undelivered);
-  const holdRecovery = new Set();
+  const persistent = config.persistQueue && !config.runOnce && !maintenance;
+  const pending = [];
   let sentCount = 0;
-  let slackUnavailable = false;
-  let deferred = 0;
-  const deferEvent = (event, key) => {
-    if (event.recovery) {
-      reopen(ctx, event);
-      return;
-    }
-    ctx.undelivered = queueUndelivered(ctx.undelivered, event);
-    holdRecovery.add(key);
-  };
   for (const event of ordered) {
-    const key = `${event.target}::${event.kind}`;
-    if (event.recovery && holdRecovery.has(key)) {
-      reopen(ctx, event);
-      continue;
-    }
-    // A late delivery was already decided in an earlier cycle. Its condition
-    // may have closed since, so it neither waits on nor restarts the throttle.
-    const late = !event.recovery && !event.release && event.at !== at;
-    const gated = late
-      ? { send: true, sent: ctx.sent }
-      : gateAlert(ctx.sent, event, at, config.throttleDurationMs);
-    // The condition is closed whether or not Slack hears about it, so the next
-    // incident must not be throttled behind an undelivered recovery.
-    if (event.release || event.recovery) ctx.sent = gated.sent;
-    if (event.release) continue;
-    if (!gated.send) continue;
-    // After one failed post, the rest wait for the next cycle. Trying each one
-    // against a dead webhook would stretch the cycle past the schedule and
-    // skip the next samples.
-    if (slackUnavailable) {
-      deferEvent(event, key);
-      deferred += 1;
-      continue;
-    }
-    try {
-      await sendSlack(
-        config.slackWebhookUrl,
-        formatAlert(event, at, config.monitorName),
-        { timeoutMs: config.slackTimeoutMs, fetchImpl: ctx.fetchImpl },
-      );
-      ctx.sent = gated.sent;
-      if (event.recovery) delete ctx.openedAt[key];
-      delete ctx.undelivered[queueKey(event)];
-      sentCount += 1;
-      console.log(`alert ${event.recovery ? 'recovered' : event.kind} ${event.target}`);
-    } catch (error) {
-      const cause = describeSlackError(error, config.slackTimeoutMs);
-      console.error(`slack send failed for ${event.kind} ${event.target}: ${cause}`);
-      slackUnavailable = true;
-      deferEvent(event, key);
-    }
+    const late = event.at !== at;
+    const gate = late ? { send: true } : gateAlert(ctx.sent, event, at, config.throttleDurationMs);
+    if (event.release || event.recovery) ctx.sent = gate.sent;
+    if (!gate.send) continue;
+    if (!event.recovery) ctx.undelivered = queueUndelivered(ctx.undelivered, event);
+    const text = alertText(event, at, config);
+    const last = pending.at(-1);
+    if (config.groupAlerts && last && last.target === event.target && !event.recovery
+      && !last.events[0].recovery && last.text.length + text.length < 2900) {
+      last.events.push(event);
+      last.text += '\n\n' + text;
+    } else pending.push({ events: [event], target: event.target, text });
   }
-  if (deferred > 0) console.error(`slack unavailable; deferred ${deferred} more message(s) to the next cycle`);
-
+  const checkpoint = async () => {
+    if (persistent) await saveQueue(config.statusLogFile + '.queue', ctx.undelivered);
+  };
+  // Write ahead of the first network request. Each acknowledgement reduces
+  // the replay window to the post in progress.
+  if (pending.length || ctx.queueDirty) await checkpoint();
+  let unavailable = at < ctx.retryAt;
+  for (const batch of pending) {
+    if (!unavailable) {
+      try {
+        await sendSlack(config.slackWebhookUrl, batch.text, {
+          timeoutMs: config.slackTimeoutMs, fetchImpl: ctx.fetchImpl, blocks: config.richSlack,
+        });
+        sentCount++;
+      } catch (error) {
+        ctx.retryAt = ctx.now() + (error.retryMs ?? 0);
+        console.error('slack send failed: ' + describeSlackError(error, config.slackTimeoutMs));
+        unavailable = true;
+      }
+    }
+    for (const event of batch.events) {
+      const key = event.target + '::' + event.kind;
+      if (unavailable) {
+        if (event.recovery) reopen(ctx, event);
+        continue;
+      }
+      if (event.recovery) {
+        delete ctx.openedAt[key];
+        ctx.stats.delete(key);
+      } else {
+        if (event.at === at) ctx.sent = gateAlert(ctx.sent, event, at, config.throttleDurationMs).sent;
+        delete ctx.undelivered[queueKey(event)];
+      }
+      console.log('alert', event.recovery ? 'recovered' : event.kind, event.target);
+    }
+    if (!unavailable) await checkpoint();
+  }
+  ctx.queueDirty = false;
   const undelivered = Object.keys(ctx.undelivered).length;
-  if (config.persistQueue && !config.runOnce && !maintenance && (ctx.queueDirty || undelivered)) {
-    await saveQueue(config.statusLogFile + '.queue', ctx.undelivered);
-    ctx.queueDirty = false;
-  }
-  await writeHistory(config.statusLogFile, {
+  const snapshot = {
+    workers,
     timestamp: new Date(at).toISOString(),
     statuses,
     probe: probes[0] ?? null,
@@ -313,7 +386,9 @@ async function runCycleBody(ctx) {
     skippedCycles: skipped,
     undelivered,
     open: openConditions(ctx),
-  }, config.maxHistory, ctx.historyFs);
+  };
+  await writeHistory(config.statusLogFile, snapshot, config.maxHistory, ctx.historyFs);
+  if (aggregate) await writePrivateJson(dailyFile, addDaily(days, snapshot));
 
   if (sentCount > 0) console.log(`sent ${sentCount} slack message(s)`);
 }
@@ -348,7 +423,8 @@ async function listenStatusServer(config, ctx) {
   const server = createStatusServer({
     host: config.host,
     token: config.statusToken,
-    readHistory: () => readHistoryFile(config.statusLogFile),
+    rateLimit: config.rateLimit,
+    readHistory: () => readSnapshots(config.statusLogFile),
     isHealthy: () => isHealthy(ctx),
   });
   await new Promise((resolve, reject) => {
@@ -392,6 +468,7 @@ export async function stop(state = {}) {
     }
     if (ctx.running) console.error('shutdown timed out while a cycle was still running');
   }
+  state.lock?.close();
   const { server } = state;
   if (server && typeof server.close === 'function') {
     server.closeAllConnections?.();
@@ -417,9 +494,12 @@ export function registerSignalHandlers(state, {
   };
   const onSigint = () => handler('SIGINT');
   const onSigterm = () => handler('SIGTERM');
+  const onReload = () => { state.ctx.reload = readEnvironment; };
+  processObj.on('SIGHUP', onReload);
   processObj.on('SIGINT', onSigint);
   processObj.on('SIGTERM', onSigterm);
   return () => {
+    processObj.off('SIGHUP', onReload);
     processObj.off('SIGINT', onSigint);
     processObj.off('SIGTERM', onSigterm);
   };
@@ -427,7 +507,7 @@ export function registerSignalHandlers(state, {
 
 async function restoreContext(ctx) {
   try {
-    const history = await readHistoryFile(ctx.config.statusLogFile);
+    const history = await readSnapshots(ctx.config.statusLogFile);
     const restored = restoreState(history, ctx.config, ctx.now());
     if (!restored) return;
     Object.assign(ctx, restored);
@@ -446,6 +526,7 @@ export async function start(env = process.env, signalOptions = {}) {
     process.exit(1);
   }
 
+  const lock = await lockHistory(config.statusLogFile);
   logStartup(config);
   const ctx = createContext(config);
   // RUN_ONCE is a smoke test, so it reports what it sees without earlier state.
@@ -464,7 +545,7 @@ export async function start(env = process.env, signalOptions = {}) {
     server = await listenStatusServer(config, ctx);
   }
 
-  const state = { server, task: null, ctx };
+  const state = { server, task: null, ctx, lock };
   const unregister = registerSignalHandlers(state, signalOptions);
   try {
     await runCycle(ctx);
@@ -519,20 +600,101 @@ export async function testSlack(env = process.env, { fetchImpl, now = Date.now()
   }
 }
 
+export function reloadConfig(ctx, env) {
+  const next = loadConfig(env);
+  for (const key of ['host', 'port', 'webEnabled', 'statusToken', 'statusLogFile', 'runOnce',
+    'cronSchedule', 'cronTimezone', 'summarySchedule', 'rateLimit', 'persistQueue', 'slackWebhookUrl']) {
+    if (ctx.config[key] !== next[key]) throw new Error('restart required for ' + key);
+  }
+  const timestamp = new Date(ctx.now()).toISOString();
+  const state = restoreState([{ timestamp, open: openConditions(ctx), masterPid: ctx.pidState.pid }], next, ctx.now());
+  for (const [url, item] of state.urlStates) {
+    const old = ctx.urlStates.get(url);
+    if (old) Object.assign(item, { lastGood: old.lastGood, missedCycles: old.missedCycles, rates: old.rates });
+  }
+  Object.assign(ctx, state, { config: next, sent: {}, checks: new Map() });
+  logStartup(next);
+}
+
+function readEnvironment() {
+  const env = { ...process.env };
+  const result = dotenv.config({ processEnv: env, quiet: true, override: false });
+  if (result.error && result.error.code !== 'ENOENT') throw new Error('cannot read configuration');
+  return env;
+}
+
+export async function command(name, env, args) {
+  const config = loadConfig(env);
+  const file = config.statusLogFile;
+  if (name === '--status') {
+    console.log(JSON.stringify((await readSnapshots(file))[0] ?? null));
+    return;
+  }
+  if (name === '--report') {
+    const history = await readSnapshots(file);
+    let days = await readHistoryFile(file + '.daily');
+    if (!days.length) {
+      for (const row of history.reverse()) {
+        if (!Array.isArray(row?.statuses) || !Number.isFinite(Date.parse(row.timestamp))) continue;
+        days = addDaily(days, { ...row, probes: row.probes ?? (row.probe ? [row.probe] : []) });
+      }
+    }
+    const windows = [1, 7, 30].map((n) => report(days, n, Date.now()));
+    if (args.includes('--csv')) {
+      console.log(Object.keys(windows[0]).join(','));
+      for (const row of windows) console.log(Object.values(row).join(','));
+    } else console.log(JSON.stringify({ windows, transitions: days.flatMap((d) => d.transitions) }));
+    return;
+  }
+  for (const warning of config.warnings) console.warn(warning);
+  if (name === '--doctor' || name === '--dry-run') {
+    if (name === '--doctor') {
+      console.log('runtime', process.version, process.platform);
+      await access(path.dirname(file), constants.W_OK);
+      for (const candidate of [file, file + '.queue', file + '.bak', file + '.daily', '.env',
+        env.SLACK_WEBHOOK_URL_FILE, env.STATUS_TOKEN_FILE].filter(Boolean)) {
+        const info = await stat(candidate).catch((error) => {
+          if (error.code !== 'ENOENT') throw error;
+        });
+        if (info && process.platform === 'linux' && (info.mode & 0o077)) console.warn('check private file permissions');
+      }
+    }
+    const results = await fetchAllStatus(config.statusUrls, { timeoutMs: config.statusTimeoutMs });
+    for (const result of results) {
+      console.log('stub_status', result.type);
+      if (result.type !== 'ok') process.exitCode = 1;
+    }
+    for (const { url, host } of config.probes) {
+      const result = await fetchProbe(url, {
+        host, timeoutMs: config.probeTimeoutMs, ranges: config.probeAcceptedStatuses,
+        expectedBody: config.expectedBody, expectedType: config.expectedType, expectedHeader: config.expectedHeader,
+      });
+      console.log('probe', result.ok ? 'ok' : 'failed');
+      if (!result.ok) process.exitCode = 1;
+    }
+  }
+  console.log('configuration valid');
+}
+
 function invokedDirectly() {
   const entry = fileURLToPath(import.meta.url);
   return Boolean(process.argv[1]) && path.resolve(process.argv[1]) === path.resolve(entry);
 }
 
 if (invokedDirectly()) {
-  // dotenv 18 reads DOTENV_OVERRIDE from the environment unless this is set.
-  dotenv.config({ quiet: true, override: false });
-  if (process.argv.includes('--test-slack')) {
-    if (!await testSlack()) process.exitCode = 1;
-  } else {
-    start().catch((error) => {
-      console.error(error.message);
-      process.exit(1);
-    });
+  try {
+    const env = readEnvironment();
+    const [name, ...args] = process.argv.slice(2);
+    if (name === '--test-slack') {
+      if (!await testSlack(env)) process.exitCode = 1;
+    } else if (['--doctor', '--dry-run', '--status', '--report', '--config-check'].includes(name)) {
+      await command(name, env, args);
+    } else if (!name || name === '--once') {
+      if (name) env.RUN_ONCE = 'true';
+      await start(env);
+    } else throw new Error('unknown command');
+  } catch (error) {
+    console.error(error.name === 'ConfigError' ? error.message : 'command failed, check configuration and file access');
+    process.exitCode = 1;
   }
 }

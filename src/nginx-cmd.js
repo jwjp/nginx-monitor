@@ -57,3 +57,18 @@ export async function runNginxTest(bin, {
     return { ok: false, reason: failureReason(error, timeoutMs) };
   }
 }
+
+export async function workerIds(pid, read = readFile) {
+  const children = await read('/proc/' + pid + '/task/' + pid + '/children', 'utf8');
+  const ids = children.trim().split(/\s+/).filter((id) => /^\d+$/.test(id));
+  const workers = await Promise.all(ids.map(async (id) => {
+    try {
+      const command = await read('/proc/' + id + '/cmdline', 'utf8');
+      return command.startsWith('nginx: worker process') && !command.includes('shutting down') ? id : null;
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      return null;
+    }
+  }));
+  return workers.filter(Boolean).sort();
+}
