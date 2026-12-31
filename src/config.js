@@ -205,7 +205,7 @@ function assertSchedule(name, value) {
   } catch {
     ok = false;
   }
-  if (!ok) throw new ConfigError(`${name} is invalid: ${value}`);
+  if (!ok) throw new ConfigError(`${name} is invalid`);
 }
 
 // The value is sent as a header and as the TLS server name.
@@ -221,7 +221,7 @@ function assertTimezone(value) {
   try {
     Intl.DateTimeFormat('en-US', { timeZone: value }).format(0);
   } catch {
-    throw new ConfigError(`CRON_TIMEZONE is not a valid time zone: ${value}`);
+    throw new ConfigError('CRON_TIMEZONE is not a valid time zone');
   }
 }
 
@@ -279,6 +279,7 @@ export function loadConfig(env) {
   const statusUrls = readStatusUrls(env);
   for (const url of statusUrls) {
     validateFetchUrl(url, { allowRemote: allowRemoteStatus, label: 'status URL' });
+    if (new URL(url).search || new URL(url).hash) throw new ConfigError('Status URLs cannot contain queries or fragments.');
   }
 
   const cronSchedule = readString(env, 'CRON_SCHEDULE', DEFAULTS.cronSchedule);

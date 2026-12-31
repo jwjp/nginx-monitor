@@ -35,7 +35,10 @@ function stderrText(error) {
 function failureReason(error, timeoutMs) {
   const lines = stderrText(error).trim().split(/\r?\n/);
   const errors = lines.filter((line) => !/\[(warn|notice|info)\]/.test(line));
-  const stderr = (errors.length > 0 ? errors : lines).join('\n').slice(0, STDERR_LIMIT);
+  const stderr = (errors.length > 0 ? errors : lines).join('\n')
+    .replace(/https?:\/\/\S+/gi, '[url]')
+    .replace(/\b(authorization|password|token|secret|api[_-]?key)\b[^\n]*/gi, '[redacted]')
+    .slice(0, STDERR_LIMIT);
   if (stderr) return stderr;
   if (error?.killed) return `timeout after ${timeoutMs} ms`;
   // A string code such as ENOENT means that the command never ran.

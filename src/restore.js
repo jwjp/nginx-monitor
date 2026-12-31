@@ -58,6 +58,7 @@ export function restoreState(history, config, now) {
   ]));
   const pidSnapshot = snapshots.find(({ snapshot }) => Number.isSafeInteger(snapshot.masterPid));
   const restored = {
+    checks: new Map(),
     extraProbes: extraProbeStates(config),
     urlStates,
     probe: initialCondition(),
@@ -74,6 +75,12 @@ export function restoreState(history, config, now) {
 
   const urlKinds = enabledUrlKinds(config);
   const reopen = ({ target, kind }) => {
+    if ((kind === 'workers' && target === 'nginx-workers' && config.minWorkers)
+      || (kind === 'dns' && target === 'dns' && config.dnsName)
+      || (kind === 'config_read' && target === 'nginx-config' && config.configWatch)) {
+      restored.checks.set(kind, target);
+      return true;
+    }
     if (urlStates.has(target) && urlKinds.has(kind)) {
       urlStates.get(target).open[kind] = true;
       return true;

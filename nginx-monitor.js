@@ -612,7 +612,7 @@ export function reloadConfig(ctx, env) {
     const old = ctx.urlStates.get(url);
     if (old) Object.assign(item, { lastGood: old.lastGood, missedCycles: old.missedCycles, rates: old.rates });
   }
-  Object.assign(ctx, state, { config: next, sent: {}, checks: new Map() });
+  Object.assign(ctx, state, { config: next, sent: {} });
   logStartup(next);
 }
 

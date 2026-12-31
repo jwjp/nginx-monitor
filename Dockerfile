@@ -1,7 +1,15 @@
-FROM node:24-alpine
+FROM node:24-alpine AS dependencies
 WORKDIR /app
 COPY package.json package-lock.json ./
-RUN npm ci --omit=dev --ignore-scripts && mkdir /state && chown node:node /state
+RUN npm ci --omit=dev --ignore-scripts
+
+FROM alpine:3.25
+RUN apk upgrade --no-cache && apk add --no-cache libstdc++ ca-certificates \
+    && adduser -D -u 1000 node && mkdir /state && chown node:node /state
+COPY --from=dependencies /usr/local/bin/node /usr/local/bin/node
+WORKDIR /app
+COPY --from=dependencies /app/node_modules ./node_modules
+COPY package.json ./
 COPY nginx-monitor.js ./
 COPY src ./src
 USER node
