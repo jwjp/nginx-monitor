@@ -1,4 +1,5 @@
-import { randomBytes } from 'node:crypto';
+import { createServer } from 'node:net';
+import { createHash, randomBytes } from 'node:crypto';
 import { readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
@@ -17,19 +18,38 @@ export async function readHistoryFile(file, readFileImpl = readFile) {
   }
 }
 
+export async function readSnapshots(file, reader = readFile) {
+  try {
+    const parsed = JSON.parse(await reader(file, 'utf8'));
+    if (!Array.isArray(parsed)) throw new SyntaxError();
+    return parsed;
+  } catch (error) {
+    if (error.code !== 'ENOENT' && error.name !== 'SyntaxError') throw error;
+    if (error.name === 'SyntaxError') console.error('status history is unreadable');
+    return readHistoryFile(file + '.bak', reader).catch(() => []);
+  }
+}
+
+// Linux releases abstract sockets even when the owner receives SIGKILL.
+export async function lockHistory(file) {
+  if (process.platform !== 'linux') return null;
+  const lock = createServer((socket) => socket.destroy());
+  const name = createHash('sha256').update(path.resolve(file)).digest('hex');
+  await new Promise((resolve, reject) => {
+    lock.once('error', () => reject(new Error('cannot lock history, check for another monitor')));
+    lock.listen('\0nginx-monitor-' + name, resolve);
+  });
+  return lock;
+}
+
 export async function writeHistory(file, snapshot, maxHistory, fs = {
   readFile,
   writeFile,
   rename,
   unlink,
 }) {
-  let history = [];
-  try {
-    history = await readHistoryFile(file, fs.readFile);
-  } catch (error) {
-    if (error.name !== 'SyntaxError') throw error;
-    console.error('status history is unreadable');
-  }
+  const history = await readSnapshots(file, fs.readFile);
+  if (history.length && maxHistory >= 1) await writePrivateJson(file + '.bak', history.slice(0, maxHistory), fs);
 
   const next = withSnapshot(history, snapshot, maxHistory);
   await writePrivateJson(file, next, fs);

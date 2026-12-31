@@ -1,6 +1,6 @@
 {
   "name": "nginx-monitor",
-  "version": "0.1.0",
+  "version": "0.6.0",
   "private": true,
   "description": "Slack watchdog for open-source NGINX stub_status.",
   "license": "Unlicense",
@@ -12,7 +12,13 @@
     "start": "node nginx-monitor.js",
     "test": "node --test",
     "test:slack": "node nginx-monitor.js --test-slack",
-    "check": "node -e \"const fs = require('node:fs'); const { execFileSync } = require('node:child_process'); for (const file of ['nginx-monitor.js', ...fs.readdirSync('src').filter((name) => name.endsWith('.js')).map((name) => 'src/' + name)]) execFileSync(process.execPath, ['--check', file], { stdio: 'inherit' })\""
+    "check": "node -e \"const fs = require('node:fs'); const { execFileSync } = require('node:child_process'); for (const file of ['nginx-monitor.js', ...fs.readdirSync('src').filter((name) => name.endsWith('.js')).map((name) => 'src/' + name)]) execFileSync(process.execPath, ['--check', file], { stdio: 'inherit' })\"",
+    "doctor": "node nginx-monitor.js --doctor",
+    "status": "node nginx-monitor.js --status",
+    "report": "node nginx-monitor.js --report",
+    "config:check": "node nginx-monitor.js --config-check",
+    "once": "node nginx-monitor.js --once",
+    "dry-run": "node nginx-monitor.js --dry-run"
   },
   "dependencies": {
     "dotenv": "^18.0.10",

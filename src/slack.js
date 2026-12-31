@@ -30,7 +30,7 @@ export function gateAlert(sent, event, now, durationMs) {
     return { send: true, sent: next };
   }
   // These are events, not conditions that stay true, so each one sends.
-  if (event.kind === 'restart' || event.kind === 'summary') return { send: true, sent };
+  if (event.instant || event.escalated || event.kind === 'restart' || event.kind === 'summary') return { send: true, sent };
   const last = sent[key];
   if (last !== undefined && (event.once === true || now - last < Math.max(durationMs, event.repeatMs ?? 0))) {
     return { send: false, sent };
@@ -78,9 +78,10 @@ export function orderDeliveries(events, undelivered = {}) {
 }
 
 export class SlackStatusError extends Error {
-  constructor(status) {
+  constructor(status, retryAfter) {
     super(`HTTP ${status}`);
     this.name = 'SlackStatusError';
+    if (status === 429 && /^\d+$/.test(retryAfter)) this.retryMs = Math.min(Number(retryAfter), 86400) * 1000;
   }
 }
 
@@ -88,7 +89,7 @@ export function describeSlackError(error, timeoutMs) {
   return error instanceof SlackStatusError ? error.message : describeFetchError(error, timeoutMs);
 }
 
-export async function sendSlack(webhookUrl, text, { timeoutMs, fetchImpl = globalThis.fetch }) {
+export async function sendSlack(webhookUrl, text, { timeoutMs, blocks = false, fetchImpl = globalThis.fetch }) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -96,12 +97,14 @@ export async function sendSlack(webhookUrl, text, { timeoutMs, fetchImpl = globa
       method: 'POST',
       redirect: 'manual',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ text }),
+      body: JSON.stringify(blocks ? {
+        text, blocks: [{ type: 'section', text: { type: 'plain_text', text: text.slice(0, 2999) } }],
+      } : { text }),
       signal: controller.signal,
     });
     await response.body?.cancel();
     if (response.status < 200 || response.status >= 300) {
-      throw new SlackStatusError(response.status);
+      throw new SlackStatusError(response.status, response.headers?.get('retry-after'));
     }
   } finally {
     clearTimeout(timer);
@@ -118,9 +121,10 @@ export async function saveQueue(file, pending) {
 
 export async function loadQueue(file, config) {
   const targets = new Set([...config.statusUrls, ...config.probes.map(({ target }) => target),
-    'nginx', 'nginx-pid', 'nginx-monitor']);
+    'nginx', 'nginx-pid', 'nginx-monitor', 'nginx-workers', 'nginx-config', 'dns']);
   const kinds = new Set(['down', 'bad_status_page', 'dropped', 'active', 'waiting', 'reading',
     'writing', 'stall', 'rate_high', 'rate_low', 'rate_anomaly', 'probe', 'slow', 'cert',
+    'capacity', 'hourly', 'workers', 'config_read', 'worker_change', 'dns', 'file_change', 'certificate_change',
     'config_test', 'restart', 'lag', 'summary']);
   let pending = {};
   for (const entry of await readHistoryFile(file)) {
@@ -130,4 +134,42 @@ export async function loadQueue(file, config) {
     pending = queueUndelivered(pending, { target, kind, at, reason });
   }
   return pending;
+}
+
+export function decorateAlert(ctx, event, at, active) {
+  const key = event.target + '::' + event.kind;
+  if (event.release) {
+    ctx.stats.delete(key);
+    return;
+  }
+  if (event.instant || ['summary', 'restart'].includes(event.kind)) return;
+  const stat = ctx.stats.get(key) ?? { failures: 0, peak: 0, escalated: false };
+  stat.peak = Math.max(stat.peak, active);
+  if (event.recovery) {
+    if (ctx.config.richSlack) event.reason += ' | failing samples ' + stat.failures + ' | peak active ' + stat.peak;
+    return;
+  }
+  if (!stat.failures) {
+    const starts = (ctx.starts.get(key) ?? []).filter((time) => at - time < 3600000);
+    starts.push(at);
+    ctx.starts.set(key, starts.slice(-3));
+    stat.flapping = starts.length >= 3;
+  }
+  stat.failures++;
+  if (stat.flapping && ctx.config.richSlack) event.reason += ' | flapping (3+ incidents in 1h)';
+  if (ctx.config.escalateMs && !stat.escalated && at - ctx.openedAt[key] >= ctx.config.escalateMs) {
+    event.escalated = true;
+    stat.escalated = true;
+    event.reason = 'CRITICAL escalation | ' + event.reason;
+  }
+  ctx.stats.set(key, stat);
+}
+
+export function alertText(event, at, config) {
+  const text = formatAlert(event, at, config.monitorName);
+  if (!config.richSlack) return text;
+  const critical = event.escalated || ['down', 'probe', 'workers', 'dns'].includes(event.kind);
+  const level = event.recovery || event.instant || ['summary', 'restart'].includes(event.kind)
+    ? 'INFO' : critical ? 'CRITICAL' : 'WARNING';
+  return level + ' ' + text;
 }

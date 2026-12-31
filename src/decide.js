@@ -88,6 +88,14 @@ function evaluateLimit(next, events, kind, url, config, { firing, incident, reco
 }
 
 function evaluateGauges(next, events, counts, config, url) {
+  if (config.capacity) {
+    const percent = counts.active * 100 / config.capacity;
+    evaluateLimit(next, events, 'capacity', url, config, {
+      firing: percent >= config.capacityPercent,
+      incident: 'estimated utilization ' + percent.toFixed(1) + '%',
+      recovery: 'estimated utilization below ' + config.capacityPercent + '%',
+    });
+  }
   for (const [kind, threshold] of [
     ['active', config.activeConnectionsThreshold],
     ['waiting', config.waitingConnectionsThreshold],
@@ -109,6 +117,14 @@ function evaluateRates(next, events, requestsDelta, elapsed, config, url) {
   const rate = requestsDelta / elapsed;
   const { requestRateMax: max, requestRateMin: min } = config;
   const text = `${rate.toFixed(1)} requests/s`;
+  const reference = config.hourlyRates?.[url];
+  if (config.hourlyFactor && reference > 0 && reference >= config.anomalyMin && !next.missedCycles) {
+    evaluateLimit(next, events, 'hourly', url, config, {
+      firing: rate >= reference * config.hourlyFactor || rate <= reference / config.hourlyFactor,
+      incident: text + ' vs same-hour average ' + reference.toFixed(1),
+      recovery: text + ' within same-hour range',
+    });
+  }
   if (config.anomalyFactor > 1 && !next.missedCycles) {
     // Freeze the reference during excursions so sustained outages cannot train it.
     if (next.rates.length === 15) {
@@ -261,7 +277,7 @@ export function decideProbe(state, result, config) {
     scope: 'probe',
     kind: 'probe',
     target,
-    reason: `${result.status ?? result.error} ${target}${host}`,
+    reason: `${result.status ?? result.error} ${target}${host}${result.mismatch ? ' ' + result.mismatch : ''}`,
   });
 }
 

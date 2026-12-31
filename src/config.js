@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { isIP } from 'node:net';
 import { hostname } from 'node:os';
 import { displayUrl } from './net.js';
 import cron from 'node-cron';
@@ -203,7 +205,7 @@ function assertSchedule(name, value) {
   } catch {
     ok = false;
   }
-  if (!ok) throw new ConfigError(`${name} is invalid: ${value}`);
+  if (!ok) throw new ConfigError(`${name} is invalid`);
 }
 
 // The value is sent as a header and as the TLS server name.
@@ -219,7 +221,7 @@ function assertTimezone(value) {
   try {
     Intl.DateTimeFormat('en-US', { timeZone: value }).format(0);
   } catch {
-    throw new ConfigError(`CRON_TIMEZONE is not a valid time zone: ${value}`);
+    throw new ConfigError('CRON_TIMEZONE is not a valid time zone');
   }
 }
 
@@ -255,9 +257,20 @@ function readHeartbeat(env) {
   return value;
 }
 
+function secret(env, name) {
+  const file = readString(env, name + '_FILE', '');
+  if (!file) return readString(env, name, '');
+  if (readString(env, name, '')) throw new ConfigError('Choose only one source for ' + name);
+  try {
+    const value = readFileSync(file, 'utf8').trim();
+    if (value && !/[\r\n]/.test(value)) return value;
+  } catch {}
+  throw new ConfigError(name + '_FILE is unreadable or empty');
+}
+
 export function loadConfig(env) {
   const warnings = [];
-  const slackWebhookUrl = readString(env, 'SLACK_WEBHOOK_URL', '');
+  const slackWebhookUrl = secret(env, 'SLACK_WEBHOOK_URL');
   if (!isSlackWebhook(slackWebhookUrl)) {
     throw new ConfigError('SLACK_WEBHOOK_URL must be an https://hooks.slack.com/services/ URL.');
   }
@@ -266,6 +279,7 @@ export function loadConfig(env) {
   const statusUrls = readStatusUrls(env);
   for (const url of statusUrls) {
     validateFetchUrl(url, { allowRemote: allowRemoteStatus, label: 'status URL' });
+    if (new URL(url).search || new URL(url).hash) throw new ConfigError('Status URLs cannot contain queries or fragments.');
   }
 
   const cronSchedule = readString(env, 'CRON_SCHEDULE', DEFAULTS.cronSchedule);
@@ -313,6 +327,18 @@ export function loadConfig(env) {
     warnings.push('CERT_WARN_DAYS needs an https PROBE_URL, so it never alerts');
   }
 
+  const dnsName = readString(env, 'DNS_NAME', '');
+  const dnsIps = readString(env, 'DNS_EXPECTED_IPS', '').split(',').map((v) => v.trim()).filter(Boolean);
+  if (Boolean(dnsName) !== Boolean(dnsIps.length) || dnsIps.some((ip) => !isIP(ip))
+    || (dnsName && !/^[a-z0-9.-]+$/i.test(dnsName))) throw new ConfigError('Invalid DNS_NAME or DNS_EXPECTED_IPS');
+  const capacity = readNumber(env, 'CONNECTION_CAPACITY', 0, warnings);
+  const capacityPercent = readNumber(env, 'CAPACITY_WARN_PERCENT', 85, warnings, (n) => n > 0 && n <= 100);
+  const expectedHeader = readString(env, 'PROBE_EXPECT_HEADER', '');
+  if (expectedHeader && !/^[\w-]+:[ \t]*\S[^\r\n]*$/.test(expectedHeader)) {
+    throw new ConfigError('PROBE_EXPECT_HEADER requires Name: value');
+  }
+  const minWorkers = readNumber(env, 'MIN_WORKERS', 0, warnings, Number.isSafeInteger);
+  if (minWorkers && !readString(env, 'NGINX_PID_FILE', '')) throw new ConfigError('MIN_WORKERS needs NGINX_PID_FILE');
   const ownRequestsByUrl = ownRequestCounts(statusUrls, urls);
   const host = normalizeHost(readString(env, 'HOST', DEFAULTS.host));
 
@@ -335,6 +361,17 @@ export function loadConfig(env) {
     alertAfterSamples: readCount(env, 'ALERT_AFTER_SAMPLES', DEFAULTS.alertAfterSamples, warnings),
     recoverAfterSamples: readCount(env, 'RECOVER_AFTER_SAMPLES', DEFAULTS.recoverAfterSamples, warnings),
     ownRequestsByUrl,
+    dnsName, dnsIps, minWorkers, capacity, capacityPercent, expectedHeader,
+    expectedBody: readString(env, 'PROBE_EXPECT_BODY', ''),
+    expectedType: readString(env, 'PROBE_EXPECT_CONTENT_TYPE', ''),
+    trackCert: readBoolean(env, 'TRACK_CERT_CHANGE', false, warnings),
+    configWatch: readString(env, 'NGINX_WATCH_FILE', ''),
+    rateLimit: readNumber(env, 'STATUS_REQUESTS_PER_MINUTE', 0, warnings, Number.isSafeInteger),
+    richSlack: readBoolean(env, 'SLACK_BLOCKS', false, warnings),
+    groupAlerts: readBoolean(env, 'GROUP_ALERTS', false, warnings),
+    escalateMs: readNumber(env, 'ESCALATE_AFTER_MINUTES', 0, warnings) * 60000,
+    daily: readBoolean(env, 'DAILY_REPORTS', false, warnings),
+    hourlyFactor: readNumber(env, 'HOURLY_ANOMALY_FACTOR', 0, warnings, (n) => !n || n > 1),
     probes,
     maintenanceWindow: readWindow(env),
     heartbeatUrl: readHeartbeat(env),
@@ -361,6 +398,6 @@ export function loadConfig(env) {
     port: readPort(env, DEFAULTS.port, warnings),
     statusLogFile: readString(env, 'STATUS_LOG_FILE', DEFAULTS.statusLogFile),
     maxHistory: readNumber(env, 'MAX_HISTORY', DEFAULTS.maxHistory, warnings),
-    statusToken: readString(env, 'STATUS_TOKEN', ''),
+    statusToken: secret(env, 'STATUS_TOKEN'),
   };
 }

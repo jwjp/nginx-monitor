@@ -216,8 +216,8 @@ test('validates PROBE_HOST and SUMMARY_SCHEDULE and warns about checks that cann
 test('.env never replaces a variable that is already set', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'nginx-monitor-env-'));
   try {
-    await writeFile(path.join(dir, '.env'), 'CRON_SCHEDULE=from-file\n');
-    const result = spawnSync(process.execPath, [fileURLToPath(new URL('../nginx-monitor.js', import.meta.url))], {
+    await writeFile(path.join(dir, '.env'), 'CRON_SCHEDULE=* * * * *\n');
+    const result = spawnSync(process.execPath, [fileURLToPath(new URL('../nginx-monitor.js', import.meta.url)), '--config-check'], {
       cwd: dir,
       env: {
         ...process.env,
@@ -228,7 +228,8 @@ test('.env never replaces a variable that is already set', async () => {
       encoding: 'utf8',
     });
     assert.equal(result.status, 1);
-    assert.match(result.stderr, /CRON_SCHEDULE is invalid: from-environment/);
+    assert.match(result.stderr, /CRON_SCHEDULE is invalid/);
+    assert.doesNotMatch(result.stderr, /from-environment/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

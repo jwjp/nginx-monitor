@@ -1,6 +1,6 @@
 # nginx-monitor
 
-Small Slack watchdog for open-source NGINX. It polls a local [`stub_status`](https://nginx.org/en/docs/http/ngx_http_stub_status_module.html) page, can probe one URL through NGINX, and sends a Slack message when the server drops connections, stops answering, or crosses a limit you set.
+Small Slack watchdog for open-source NGINX. It polls a local [`stub_status`](https://nginx.org/en/docs/http/ngx_http_stub_status_module.html) page, can probe up to eight URLs through NGINX, and sends a Slack message when the server drops connections, stops answering, or crosses a limit you set.
 
 The operating idea matches [pm2-monitor](https://github.com/jwjp/pm2-monitor): one Node.js process, environment variables, a cron schedule, throttled Slack alerts, and a loopback JSON status endpoint.
 
@@ -32,7 +32,7 @@ On each scheduled cycle the runtime:
 - Compares counters with the previous good sample. Counters that move backward mean NGINX restarted. That sample becomes the new baseline, and the cycle reports the restart.
 - Alerts when accepted connections in the interval exceed handled connections by `DROPPED_CONNECTIONS_MIN`. It reads the page again first, because a busy NGINX briefly counts a connection as accepted before it counts it as handled.
 - Alerts when active, waiting, reading, or writing connections cross an operator threshold. All four default to off. The useful number depends on `worker_processes` and `worker_connections`.
-- Optionally requests one probe URL and alerts on a redirect, a transport error, or a status outside the accepted set. A redirect fails even when its status is inside the default `200-399`.
+- Optionally requests each probe URL and alerts on a redirect, a transport error, or a status outside the accepted set. A redirect fails even when its status is inside the default `200-399`.
 - Optionally alerts when that probe is slow, or when its certificate is close to expiry. The certificate alert repeats at most once a day.
 - Optionally alerts when requests per second rise above a maximum or fall below a minimum.
 - Optionally runs `nginx -t` and reads the master pid file. Both stay off unless configured, so the process can run without root. A failure alert names the cause, such as the `[emerg]` line or `ENOENT`.
@@ -243,11 +243,35 @@ The example unit uses `Restart=on-failure`, an unprivileged user, and a read-onl
 
 On a host that already uses PM2, an optional ecosystem file may supervise the same Node process under the name `nginx-monitor`.
 
+## Operating v0.6.0
+
+Use `npm run config:check` for offline validation and `npm run doctor` for file permissions and HTTP checks. As in pm2-monitor, `npm run dry-run` samples HTTP without Slack or history writes and `npm run once` executes a real cycle. `npm run status` prints the latest stored snapshot. Inside the minimal image use `node nginx-monitor.js --doctor`, `--config-check`, `--status` or `--report` directly.
+
+On Linux, one process holds an abstract socket per absolute history path in its network namespace. Give each installation a separate writable directory. A valid previous history is retained in `.bak` and read if the primary is missing or corrupt. Appending `.queue` gives the private incident journal. With persistence enabled it is written before posting and updated after each accepted batch. An interrupted acknowledgement may replay a message. Slack 429 responses defer posts by the integer Retry-After seconds (up to one day in memory).
+
+Send SIGHUP to the monitor to validate a fresh .env before the next scheduled cycle. Process variables still take precedence. Targets and thresholds can change live. Restart for schedules, server binding, credentials, history location or queue mode. Invalid reloads keep the previous configuration. Docker env_file changes require container recreation.
+
+| Option | Default | Effect |
+|---|---|---|
+| `SLACK_WEBHOOK_URL_FILE`, `STATUS_TOKEN_FILE` | empty | Read a single line from a private file such as a Docker secret mounted under /run/secrets. Leave its inline variable empty. |
+| `STATUS_REQUESTS_PER_MINUTE` | 0 | Limit /status per socket address per minute, including unauthorized requests. Zero disables. Health stays available. |
+| `CONNECTION_CAPACITY`, `CAPACITY_WARN_PERCENT` | 0, 85 | Estimate active connections as a percentage of operator-supplied capacity. Zero capacity disables. Upstream sockets are outside this estimate. |
+| `MIN_WORKERS`, `NGINX_WATCH_FILE` | 0, empty | Count worker children of the configured master in Linux procfs, report turnover and track changes to one readable file. Use on the host. |
+| `DNS_NAME`, `DNS_EXPECTED_IPS` | empty | Require at least one A or AAAA record and allow only listed comma-separated addresses. |
+| `PROBE_EXPECT_BODY`, `PROBE_EXPECT_CONTENT_TYPE`, `PROBE_EXPECT_HEADER` | empty | Require a literal UTF-8 substring, media type without parameters or exact Name: value across all probes. Body checks reject over 64 KiB. Never store bodies or header values. |
+| `TRACK_CERT_CHANGE` | false | Compare verified leaf fingerprints. Change checks establish a fresh baseline at startup. |
+| `SLACK_BLOCKS`, `GROUP_ALERTS`, `ESCALATE_AFTER_MINUTES` | false, false, 0 | Enable severity, recovery sample counts and peak active, mark three openings per hour as flapping, combine adjacent same-target incidents and escalate once on a continuing failure after the threshold. Incident statistics reset at startup. |
+| `DAILY_REPORTS`, `HOURLY_ANOMALY_FACTOR` | false, 0 | Store 30 UTC dates in .daily. A factor above one also enables storage and compares against the same UTC hour on at least three previous dates. |
+
+Use `npm run --silent report` for JSON and `npm run --silent report -- --csv` for CSV. Windows cover 1, 7 and 30 UTC calendar days including today. Without aggregates only retained snapshots count. Availability measures samples where all status and probe checks passed, including maintenance. MTTR covers completed outages. Latency percentiles pool measured probe times. JSON includes up to 100 before/after transitions per day. Keep status URLs free of queries and fragments.
+
+The release workflow publishes `ghcr.io/jwjp/nginx-monitor:v0.6.0` and `latest` for Linux amd64 after tests and scanning. Use a pinned digest from the release for reproducible deployments. Authenticate to GHCR if the package is private. The image checks /healthz when the web server is enabled. To roll back, stop the monitor, restore a saved configuration and state directory, and start the previous image or Git revision.
+
 ## Operational options
 
 | Setting | Default | Behavior |
 |---|---|---|
-| `PERSIST_SLACK_QUEUE` | false | Atomically save pending incidents and summaries to `STATUS_LOG_FILE` plus `.queue` at cycle end. Restore current targets on startup. |
+| `PERSIST_SLACK_QUEUE` | false | Atomically save pending incidents and summaries to `STATUS_LOG_FILE` plus `.queue` before posting and after acknowledgements. Restore current targets on startup. |
 | `HEARTBEAT_URL` | empty | GET a secret HTTPS URL after writing history, even when NGINX is down. Five-second timeout, no userinfo or redirects. Failures log a warning without the URL. |
 | `PROBE_URLS` | empty | Append comma-separated URLs after `PROBE_URL`. Run up to eight probes in parallel. |
 | `PROBE_HOSTS` | empty | One comma-separated host per probe including the first. Use `-` for the URL host. Without this list all probes use `PROBE_HOST`. |
