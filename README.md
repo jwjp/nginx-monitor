@@ -134,6 +134,8 @@ CERT_WARN_DAYS=14
 
 `SUMMARY_SCHEDULE=0 9 * * *` posts a summary of the last 24 hours every morning, built from the history file. If it does not arrive, the monitor or its webhook is broken.
 
+The summary covers only cycles retained by `MAX_HISTORY` in the last 24 hours. It separates `down` and `bad_status_page` counts per URL, counts failed `nginx -t` and PID file checks, and reports the peak Slack queue size. Probe p95 and maximum latency use only measured times to response headers. Missing responses count as failures. The summary skips malformed entries.
+
 Narrow the schedule when a quiet window is intentional:
 
 ```env
