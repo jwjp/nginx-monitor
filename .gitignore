@@ -15,3 +15,6 @@ status-history.json.bak
 *.daily.*.tmp
 *.bak.*.tmp
 secrets/
+*.mute
+*.mute.*.tmp
+/probes.json

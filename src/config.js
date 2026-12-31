@@ -268,6 +268,41 @@ function secret(env, name) {
   throw new ConfigError(name + '_FILE is unreadable or empty');
 }
 
+function readProbeFile(file) {
+  if (!file) return [];
+  try {
+    const { probes } = JSON.parse(readFileSync(file, 'utf8'));
+    const allowed = ['url', 'host', 'name', 'expectedStatus', 'expectedBody', 'expectedType',
+      'expectedHeader', 'slowMs', 'timeoutMs', 'certWarnDays', 'slo'];
+    if (!Array.isArray(probes) || !probes.length || probes.length > 8) throw new Error();
+    for (const item of probes) {
+      if (typeof item.url !== 'string' || !item.url || Object.keys(item).some((k) => !allowed.includes(k))) throw new Error();
+      for (const key of ['name', 'host', 'expectedBody', 'expectedType', 'expectedHeader']) {
+        if (key in item && typeof item[key] !== 'string') throw new Error();
+      }
+      if (item.name && !/^[\p{L}\p{N} ._-]{1,64}$/u.test(item.name)) throw new Error();
+      if (item.expectedHeader && !/^[\w-]+:[ \t]*\S[^\r\n]*$/.test(item.expectedHeader)) throw new Error();
+      for (const key of ['slowMs', 'certWarnDays', 'timeoutMs', 'slo']) {
+        if (key in item && (!Number.isFinite(item[key]) || item[key] < 0)) throw new Error();
+      }
+      if (item.timeoutMs === 0 || item.timeoutMs > MAX_TIMEOUT_MS || item.slo > 100) throw new Error();
+      if ('expectedStatus' in item) item.ranges = parseAcceptedStatuses(item.expectedStatus);
+    }
+    return probes;
+  } catch {
+    throw new ConfigError('PROBE_CONFIG_FILE is unreadable or invalid.');
+  }
+}
+
+function runbook(env, key) {
+  const value = readString(env, key, '');
+  if (!value) return '';
+  validateFetchUrl(value, { allowRemote: true, label: key });
+  const url = new URL(value);
+  if (url.protocol !== 'https:' || url.search) throw new ConfigError(key + ' requires HTTPS without a query.');
+  return url.href;
+}
+
 export function loadConfig(env) {
   const warnings = [];
   const slackWebhookUrl = secret(env, 'SLACK_WEBHOOK_URL');
@@ -293,15 +328,20 @@ export function loadConfig(env) {
   const urls = [readString(env, 'PROBE_URL', ''), ...readString(env, 'PROBE_URLS', '').split(',')]
     .map((url) => url.trim()).filter(Boolean);
   const hosts = readString(env, 'PROBE_HOSTS', '').split(',').map((host) => host.trim()).filter(Boolean);
+  const custom = readProbeFile(readString(env, 'PROBE_CONFIG_FILE', ''));
+  if (custom.length && (urls.length || hosts.length)) throw new ConfigError('Choose probe URLs or PROBE_CONFIG_FILE.');
+  urls.push(...custom.map((item) => item.url));
   if (urls.length > 8 || (hosts.length && hosts.length !== urls.length)) {
     throw new ConfigError('Use up to eight probes and one PROBE_HOSTS entry per probe.');
   }
   const fallbackHost = readProbeHost(env);
   const probes = urls.map((url, index) => {
     validateFetchUrl(url, { allowRemote: allowRemoteProbe, label: 'PROBE_URL' });
-    const host = hosts.length ? readProbeHost({ PROBE_HOST: hosts[index] === '-' ? '' : hosts[index] }) : fallbackHost;
-    const target = displayUrl(url) + (hosts.length && host ? ' as ' + host : '');
-    return { url, host, target };
+    const item = custom[index] ?? {};
+    const override = item.host ?? hosts[index];
+    const host = override === undefined ? fallbackHost : readProbeHost({ PROBE_HOST: override === '-' ? '' : override });
+    const target = (item.name ? item.name + ' ' : '') + displayUrl(url) + (override && host ? ' as ' + host : '');
+    return { ...item, url, host, target };
   });
   if (new Set(probes.map((probe) => probe.target)).size !== probes.length) {
     throw new ConfigError('Probe targets must be distinct after removing queries and fragments.');
@@ -334,6 +374,15 @@ export function loadConfig(env) {
   const capacity = readNumber(env, 'CONNECTION_CAPACITY', 0, warnings);
   const capacityPercent = readNumber(env, 'CAPACITY_WARN_PERCENT', 85, warnings, (n) => n > 0 && n <= 100);
   const expectedHeader = readString(env, 'PROBE_EXPECT_HEADER', '');
+  for (const probe of probes) {
+    probe.timeoutMs ??= probeTimeoutMs;
+    probe.slowMs ??= probeSlowMs;
+    probe.certWarnDays ??= certWarnDays;
+    probe.ranges ??= probeAcceptedStatuses;
+    probe.expectedHeader ??= expectedHeader;
+    probe.expectedBody ??= readString(env, 'PROBE_EXPECT_BODY', '');
+    probe.expectedType ??= readString(env, 'PROBE_EXPECT_CONTENT_TYPE', '');
+  }
   if (expectedHeader && !/^[\w-]+:[ \t]*\S[^\r\n]*$/.test(expectedHeader)) {
     throw new ConfigError('PROBE_EXPECT_HEADER requires Name: value');
   }
@@ -361,6 +410,13 @@ export function loadConfig(env) {
     alertAfterSamples: readCount(env, 'ALERT_AFTER_SAMPLES', DEFAULTS.alertAfterSamples, warnings),
     recoverAfterSamples: readCount(env, 'RECOVER_AFTER_SAMPLES', DEFAULTS.recoverAfterSamples, warnings),
     ownRequestsByUrl,
+    runbooks: { general: runbook(env, 'RUNBOOK_URL'), probe: runbook(env, 'RUNBOOK_PROBE_URL'), cert: runbook(env, 'RUNBOOK_CERT_URL') },
+    hints: readBoolean(env, 'ALERT_HINTS', false, warnings),
+    slo: readNumber(env, 'SLO_PERCENT', 0, warnings, (n) => n <= 100),
+    gapSeconds: readNumber(env, 'MAX_SAMPLE_GAP_SECONDS', 180, warnings, (n) => n > 0),
+    rssLimit: readNumber(env, 'MONITOR_RSS_MB', 0, warnings),
+    cpuLimit: readNumber(env, 'MONITOR_CPU_PERCENT', 0, warnings),
+    loopLimit: readNumber(env, 'MONITOR_LOOP_DELAY_MS', 0, warnings),
     dnsName, dnsIps, minWorkers, capacity, capacityPercent, expectedHeader,
     expectedBody: readString(env, 'PROBE_EXPECT_BODY', ''),
     expectedType: readString(env, 'PROBE_EXPECT_CONTENT_TYPE', ''),

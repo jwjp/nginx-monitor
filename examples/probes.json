@@ -1,0 +1,22 @@
+{
+  "probes": [
+    {
+      "name": "API",
+      "url": "https://127.0.0.1/health",
+      "host": "api.example.org",
+      "expectedStatus": 200,
+      "expectedBody": "healthy",
+      "expectedType": "application/json",
+      "slowMs": 500,
+      "slo": 99.95
+    },
+    {
+      "name": "Admin",
+      "url": "https://127.0.0.1/login",
+      "host": "admin.example.org",
+      "expectedStatus": "200,401",
+      "slowMs": 1500,
+      "slo": 99.9
+    }
+  ]
+}

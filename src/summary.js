@@ -76,16 +76,36 @@ export function summarize(history, now) {
 
 const DAY = 86400000;
 
-export function addDaily(days, snapshot) {
+export function addDaily(days, snapshot, gapSeconds = 180) {
   const at = Date.parse(snapshot.timestamp);
   const date = snapshot.timestamp.slice(0, 10);
   const next = days.filter((d) => d?.date && Date.parse(d.date) > Date.parse(date) - 30 * DAY);
   let day = next.find((d) => d.date === date);
   const previous = next[0];
+  if (previous?.last?.at >= at) return days;
   if (!day) {
     day = { date, samples: 0, ok: 0, incidents: 0, recoveries: 0, recoveryMs: 0,
       latency: {}, hours: [], since: previous?.since ?? null, last: previous?.last ?? null, transitions: [] };
     next.unshift(day);
+  }
+  const prior = previous?.last;
+  day.schemaVersion = 1;
+  if (prior?.services && at > prior.at && at - prior.at <= gapSeconds * 1000) {
+    // Charge the previous observation only through the next timely poll.
+    for (const bucket of new Set([previous, day])) {
+      const start = Date.parse(bucket.date);
+      const ms = Math.min(at, start + DAY) - Math.max(prior.at, start);
+      if (ms <= 0) continue;
+      bucket.intervals ??= [];
+      for (const { target, ok } of prior.services) {
+        let totals = bucket.intervals.find((r) => r.target === target);
+        if (!totals) {
+          totals = { target, up: 0, down: 0, planned: 0 };
+          bucket.intervals.push(totals);
+        }
+        totals[prior.maintenance ? 'planned' : ok ? 'up' : 'down'] += ms;
+      }
+    }
   }
   const healthy = snapshot.statuses.every((s) => s.state === 'ok')
     && snapshot.probes.every((p) => p.ok);
@@ -104,7 +124,10 @@ export function addDaily(days, snapshot) {
     day.transitions.push({ before: day.last, after: current });
     day.transitions = day.transitions.slice(-100);
   }
-  day.last = current;
+  day.last = { ...current, maintenance: snapshot.maintenance === true, services: [
+    { target: 'all', ok: healthy },
+    ...snapshot.probes.filter((p) => p.target).map(({ target, ok }) => ({ target, ok })),
+  ] };
   for (const probe of snapshot.probes) {
     if (Number.isFinite(probe.durationMs)) {
       const bucket = Math.round(probe.durationMs);
@@ -130,11 +153,44 @@ export function hourlyRates(days, at, urls) {
   const hour = new Date(at).getUTCHours();
   const rates = {};
   for (const url of urls) {
-    const rows = days.filter((d) => d.date < today && at - Date.parse(d.date) < 31 * DAY)
+    const weekend = (value) => [0, 6].includes(new Date(value).getUTCDay());
+    const rows = days.filter((d) => d.date < today && at - Date.parse(d.date) < 31 * DAY
+      && weekend(d.date) === weekend(at))
       .flatMap((d) => d.hours).filter((r) => r.url === url && r.hour === hour);
     if (rows.length >= 3) rates[url] = rows.reduce((n, r) => n + r.requests / r.seconds, 0) / rows.length;
   }
   return rates;
+}
+
+export function csvValue(value) {
+  if (typeof value !== 'string') return value ?? '';
+  const safe = /^[\s]*[=@+\-]/.test(value) ? "'" + value : value;
+  return '"' + safe.replaceAll('"', '""') + '"';
+}
+
+export function reportServices(days, count, now, config) {
+  const start = Math.floor(now / DAY) * DAY - (count - 1) * DAY;
+  const rows = days.filter((d) => Date.parse(d.date) >= start && Date.parse(d.date) <= now);
+  const summary = report(days, count, now);
+  const empty = Object.fromEntries(Object.keys(summary).map((key) => [key, key === 'days' ? count : null]));
+  const services = [{ target: 'all', slo: config.slo }, ...config.probes];
+  return services.map(({ target, slo = config.slo }) => {
+    const intervals = rows.flatMap((day) => day.intervals ?? []).filter((item) => item.target === target);
+    const total = (field) => intervals.reduce((sum, item) => sum + item[field], 0);
+    const observed = total('up') + total('down');
+    const planned = total('planned');
+    const span = Math.max(0, now - start - planned);
+    const coverage = span ? Math.min(100, 100 * observed / span) : 0;
+    return {
+      target, ...(target === 'all' ? summary : empty),
+      observedSeconds: observed / 1000, downSeconds: total('down') / 1000,
+      maintenanceSeconds: planned / 1000, unknownSeconds: Math.max(0, span - observed) / 1000,
+      coveragePercent: +coverage.toFixed(3), confidence: coverage >= 95 ? 'high' : 'partial',
+      timeAvailabilityPercent: observed ? +(100 * total('up') / observed).toFixed(4) : null,
+      sloPercent: slo || null,
+      remainingBudgetSeconds: observed && slo ? +((observed * (100 - slo) / 100 - total('down')) / 1000).toFixed(3) : null,
+    };
+  });
 }
 
 export function report(days, count, now) {
