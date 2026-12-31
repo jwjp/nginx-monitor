@@ -138,7 +138,7 @@ Reading: 6 Writing: 179 Waiting: 106
 
 호스트가 `hooks.slack.com`이고 경로가 `/services/`로 시작하는 `https` URL만 받습니다.
 
-알림 사건마다 메시지를 하나 보냅니다. 헤더는 `[nginx]`로 시작하고, `MONITOR_NAME`, 대상 라벨, UTC 시각, 이유를 넣습니다. 웹훅 URL은 넣지 않습니다. 모든 호스트가 같은 루프백 URL을 보기 때문에 `MONITOR_NAME`의 기본값은 호스트 이름입니다. 이름, 대상, 이유의 `&`, `<`, `>`는 이스케이프합니다. Slack은 이 문자를 링크와 멘션으로 읽고, `nginx -t` stderr는 설정 내용을 그대로 보여줄 수 있기 때문입니다.
+기본적으로 알림 사건마다 메시지를 하나 보냅니다. 헤더는 `[nginx]`로 시작하고, `MONITOR_NAME`, 대상 라벨, UTC 시각, 이유를 넣습니다. 웹훅 URL은 넣지 않습니다. 모든 호스트가 같은 루프백 URL을 보기 때문에 `MONITOR_NAME`의 기본값은 호스트 이름입니다. 이름, 대상, 이유의 `&`, `<`, `>`는 이스케이프합니다. Slack은 이 문자를 링크와 멘션으로 읽고, `nginx -t` stderr는 설정 내용을 그대로 보여줄 수 있기 때문입니다.
 
 반복 억제 키는 `${target}::${kind}`입니다. 조건이 계속 참이면, 같은 키를 `THROTTLE_DURATION_MS` 안에 이미 보냈을 때 전송을 건너뜁니다. 그 대상과 종류의 복구는 키를 지웁니다. 그래서 다음 사건은 바로 전송됩니다. 복구 메시지가 억제로 사라지면 안 됩니다. `restart`는 계속 참인 조건이 아니라 사건이므로, 재시작마다 전송하고 억제하지 않습니다. 크래시 루프여도 대상별로 사이클당 최대 한 번입니다.
 
@@ -232,11 +232,35 @@ pm2-monitor의 인가 동작을 따릅니다. 여기서 다시 구현합니다. 
 
 systemd 예시는 `Restart=on-failure`, 권한 없는 `User=`, `NoNewPrivileges=true`, `ProtectSystem=strict`를 씁니다. `StateDirectory=`와 그에 맞춘 `WorkingDirectory=`가 이력 파일을 쓸 자리를 만듭니다. PM2 예시는 선택 사항이고 프로세스 이름은 `nginx-monitor`입니다.
 
+## v0.6.0 운영 안내
+
+`npm run config:check`는 오프라인 설정 검증, `npm run doctor`는 파일 권한과 HTTP 검사에 사용합니다. pm2-monitor와 같이 `npm run dry-run`은 Slack 전송과 이력 기록 없이 HTTP를 확인하고 `npm run once`는 실제 한 주기를 실행합니다. `npm run status`는 최근 저장된 상태를 보여 줍니다. 최소 실행 이미지에서는 `node nginx-monitor.js --doctor`, `--config-check`, `--status`, `--report`를 직접 실행하세요.
+
+Linux에서는 같은 네트워크 네임스페이스 내 이력 절대 경로별로 추상 소켓을 점유해 중복 실행을 막습니다. 인스턴스마다 별도 쓰기 디렉터리를 사용하세요. 이력이 손상되거나 사라지면 직전 정상본인 `.bak`을 읽습니다. 큐 영속화 시 `.queue` 파일에 전송 전에 기록하고 성공할 때마다 갱신합니다. 응답 확인 중 중단되면 메시지가 중복될 수 있습니다. Slack 429 응답의 Retry-After 초만큼 전송을 미룹니다. 최대 하루이며 메모리에서만 유지합니다.
+
+모니터에 SIGHUP을 보내면 다음 주기 전에 .env를 재검증합니다. 프로세스 환경변수가 우선합니다. 대상과 임계치는 실행 중 변경할 수 있습니다. 스케줄, 서버 바인딩, 인증 정보, 이력 위치, 큐 모드 변경은 재시작하세요. 재검증 실패 시 기존 설정을 유지합니다. Docker env_file 변경은 컨테이너를 다시 생성해야 합니다.
+
+| 옵션 | 기본값 | 동작 |
+|---|---|---|
+| `SLACK_WEBHOOK_URL_FILE`, `STATUS_TOKEN_FILE` | 비어 있음 | /run/secrets 아래 Docker secret 등 비공개 파일에서 한 줄을 읽습니다. 해당 직접 입력 변수는 비워 두세요. |
+| `STATUS_REQUESTS_PER_MINUTE` | 0 | 접속 주소별 /status 분당 요청을 제한합니다. 인증 실패를 포함하고 건강 확인은 제외합니다. 0이면 끕니다. |
+| `CONNECTION_CAPACITY`, `CAPACITY_WARN_PERCENT` | 0, 85 | 설정한 용량 대비 활성 연결 비율을 추정합니다. 용량 0이면 끕니다. 업스트림 소켓은 포함하지 않습니다. |
+| `MIN_WORKERS`, `NGINX_WATCH_FILE` | 0, 비어 있음 | Linux 호스트에서 마스터 PID의 자식 워커 수와 교체를 확인하고 지정 파일 하나의 변경을 감지합니다. |
+| `DNS_NAME`, `DNS_EXPECTED_IPS` | 비어 있음 | A 또는 AAAA 응답이 하나 이상 필요하며 모든 주소가 쉼표로 구분한 목록에 있어야 합니다. |
+| `PROBE_EXPECT_BODY`, `PROBE_EXPECT_CONTENT_TYPE`, `PROBE_EXPECT_HEADER` | 비어 있음 | 모든 프로브에 UTF-8 부분 문자열, 매개변수를 제외한 미디어 유형, Name: value 일치 검사를 적용합니다. 본문 검사 시 64KiB 초과는 실패입니다. 본문과 헤더 값은 저장하지 않습니다. |
+| `TRACK_CERT_CHANGE` | false | 검증한 서버 인증서 지문을 비교합니다. 변경 감지 기준은 프로세스 시작 시 새로 설정합니다. |
+| `SLACK_BLOCKS`, `GROUP_ALERTS`, `ESCALATE_AFTER_MINUTES` | false, false, 0 | 심각도, 복구 시 실패 횟수와 최대 활성 연결 수, 시간당 3회 이상 장애 반복 표시를 지원합니다. 같은 대상의 연속 사건을 묶고 설정 시간 이후 계속되는 장애를 한 번 격상합니다. 사건 통계는 재시작 시 초기화합니다. |
+| `DAILY_REPORTS`, `HOURLY_ANOMALY_FACTOR` | false, 0 | UTC 기준 30일을 .daily에 저장합니다. 배수가 1보다 크면 저장을 켜고 이전 최소 3일의 동일 UTC 시간대와 비교합니다. |
+
+JSON은 `npm run --silent report`, CSV는 `npm run --silent report -- --csv`로 출력합니다. 오늘을 포함한 UTC 기준 1·7·30일 통계입니다. 집계가 없으면 보관된 이력만 사용합니다. 가용성은 점검 시간을 포함해 모든 상태 확인과 프로브가 성공한 샘플 비율입니다. MTTR은 복구가 완료된 장애를 기준으로 하며 응답 시간 백분위수는 모든 프로브 측정값을 합산합니다. JSON에는 하루 최대 100건의 상태 전환 전후 기록이 포함됩니다. 상태 URL에는 쿼리와 프래그먼트를 넣지 마세요.
+
+릴리스 워크플로는 테스트와 검사 후 Linux amd64용 `ghcr.io/jwjp/nginx-monitor:v0.6.0`과 `latest`를 배포합니다. 재현 가능한 배포에는 릴리스에 명시된 다이제스트를 사용하세요. 패키지가 비공개이면 GHCR 인증이 필요합니다. 이미지에서 웹 서버 활성화 시 /healthz를 검사합니다. 롤백 시 모니터를 중지하고 백업한 설정과 상태 디렉터리를 복원한 뒤 이전 이미지 또는 Git 버전을 실행하세요.
+
 ## 운영 옵션
 
 | 변수 | 기본값 | 동작 |
 |---|---|---|
-| `PERSIST_SLACK_QUEUE` | false | 대기 중인 사건과 요약을 사이클 종료 시 `STATUS_LOG_FILE` 뒤에 `.queue`를 붙인 별도 파일에 원자적으로 저장합니다. 시작 시 현재 대상의 메시지를 복원합니다. |
+| `PERSIST_SLACK_QUEUE` | false | 대기 중인 사건과 요약을 전송 전과 전송 확인 후 `STATUS_LOG_FILE` 뒤에 `.queue`를 붙인 별도 파일에 원자적으로 저장합니다. 시작 시 현재 대상의 메시지를 복원합니다. |
 | `HEARTBEAT_URL` | 비어 있음 | NGINX 장애 중에도 이력 저장 후 비밀 HTTPS 주소로 GET을 보냅니다. 제한은 5초이며 URL 사용자 정보와 리다이렉트를 거부합니다. 실패하면 주소 없이 경고만 남깁니다. |
 | `PROBE_URLS` | 비어 있음 | `PROBE_URL` 뒤에 쉼표로 구분한 URL을 추가합니다. 최대 8개를 병렬로 확인합니다. |
 | `PROBE_HOSTS` | 비어 있음 | 첫 URL부터 순서대로 호스트를 하나씩 쉼표로 구분해 지정합니다. `-`는 URL 호스트를 씁니다. 목록이 없으면 모두 `PROBE_HOST`를 씁니다. |
