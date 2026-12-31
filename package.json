@@ -1,6 +1,6 @@
 {
   "name": "nginx-monitor",
-  "version": "0.6.0",
+  "version": "0.10.0",
   "private": true,
   "description": "Slack watchdog for open-source NGINX stub_status.",
   "license": "Unlicense",
@@ -9,6 +9,17 @@
     "node": ">=22"
   },
   "scripts": {
+    "setup": "node scripts/manage.mjs setup",
+    "version:check": "node scripts/manage.mjs updates",
+    "migrate": "node scripts/manage.mjs migrate",
+    "install:service": "sh scripts/service.sh install",
+    "update:service": "sh scripts/service.sh update",
+    "rollback:service": "sh scripts/service.sh rollback",
+    "uninstall:service": "sh scripts/service.sh uninstall",
+    "mute": "node nginx-monitor.js --mute",
+    "unmute": "node nginx-monitor.js --unmute",
+    "mute:status": "node nginx-monitor.js --mute-status",
+    "test:soak": "node --expose-gc integration/soak.mjs",
     "start": "node nginx-monitor.js",
     "test": "node --test",
     "test:slack": "node nginx-monitor.js --test-slack",

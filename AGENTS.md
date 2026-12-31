@@ -232,6 +232,22 @@ Examples under `examples/` are configuration the operator copies. They are not i
 
 The systemd example uses `Restart=on-failure`, an unprivileged `User=`, `NoNewPrivileges=true`, and `ProtectSystem=strict`. `StateDirectory=` with a matching `WorkingDirectory=` gives the history file a writable place. The PM2 example is optional and names the process `nginx-monitor`.
 
+## v0.10.0 operator guide
+
+- Run `npm run setup` with an existing absolute webhook secret path or review `.env.example`. Setup never replaces .env. `npm run migrate` stages defaults in .env.migrated for review. Check local and remote versions with `node nginx-monitor.js --version` and `npm run version:check`.
+- Set `PROBE_CONFIG_FILE` to a private copy of [examples/probes.json](examples/probes.json) instead of PROBE_URL, PROBE_URLS and PROBE_HOSTS. Up to eight probes inherit shared settings. Override name, host, expectedStatus, expectedBody, expectedType, expectedHeader, slowMs, timeoutMs, certWarnDays and slo. The same loopback guard and manual redirects apply. Use stable names because changing a target starts a new series.
+- `npm run mute -- --duration 30m --reason maintenance` pauses Slack for 1 minute to 30 days (m, h or d). Use `npm run mute:status` or `npm run unmute`. Run against the same history path and user as the service. The .mute file contains the private reason. Polling continues and a summary follows the next observed unmute. In Docker use `node nginx-monitor.js --mute --duration 30m`. Scheduled maintenance still applies.
+- `ALERT_AFTER_SECONDS=0` adds no delay. A positive value also requires elapsed failure time for status fetches and probes. Clock regression resets timing and counter baselines. SIGHUP rejects settings with warnings. `ALERT_HINTS=false` enables no suggestions. Optional `RUNBOOK_URL`, `RUNBOOK_PROBE_URL` and `RUNBOOK_CERT_URL` accept query-free HTTPS links.
+- `MONITOR_RSS_MB`, `MONITOR_CPU_PERCENT` and `MONITOR_LOOP_DELAY_MS` default to 0 (off). CPU uses one core as 100%. Loop delay measures peak excess above a 20 ms timer. Hourly baselines separate UTC weekdays from weekends.
+- Set `SLO_PERCENT` or a per-probe slo to enable time budgets. Zero disables the objective. A sample covers time until the next poll only when the interval is at most `MAX_SAMPLE_GAP_SECONDS` (180 by default). Longer gaps and unobserved time stay unknown. Maintenance is excluded from time availability. Reports label coverage below 95% partial. Remaining budget uses observed seconds times the permitted failure fraction minus measured downtime. Negative values mean overspend. Legacy sample metrics remain in the all row.
+- State records use schema version 1. Legacy unversioned arrays remain readable. Stop before rolling back and retain matching backups of configuration, history, queue, mute and daily files. Run `npm run test:soak` for accelerated failures and `node integration/crash.mjs` on Linux for isolated child termination.
+
+### Linux service and signed images
+
+From a trusted checkout with system Node 22+, npm and .env, run `sudo sh scripts/service.sh install`. Use update from the new checkout, rollback for the preceding installation and uninstall to remove the managed unit. These actions have matching npm scripts ending in :service. The installer uses /etc/nginx-monitor/monitor.env, /opt/nginx-monitor/releases and /var/lib/nginx-monitor. Use absolute paths readable by the nginx-monitor user. Uninstall retains configuration, releases and data.
+
+The v0.10.0 release replaces the older single-platform instructions below. Use `ghcr.io/jwjp/nginx-monitor:v0.10.0` on Linux amd64 or arm64. Verify the release digest before deployment. The release contains checksums and CycloneDX SBOMs for each platform. See [troubleshooting](TROUBLESHOOTING.md), [changes](CHANGELOG.md) and [security reporting](SECURITY.md).
+
 ## Operating v0.6.0
 
 Use `npm run config:check` for offline validation and `npm run doctor` for file permissions and HTTP checks. As in pm2-monitor, `npm run dry-run` samples HTTP without Slack or history writes and `npm run once` executes a real cycle. `npm run status` prints the latest stored snapshot. Inside the minimal image use `node nginx-monitor.js --doctor`, `--config-check`, `--status` or `--report` directly.

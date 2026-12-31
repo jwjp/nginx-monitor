@@ -1,5 +1,25 @@
 # nginx-monitor
 
+[![CI](https://github.com/jwjp/nginx-monitor/actions/workflows/test.yml/badge.svg)](https://github.com/jwjp/nginx-monitor/actions/workflows/test.yml) [![Release](https://img.shields.io/github/v/release/jwjp/nginx-monitor)](https://github.com/jwjp/nginx-monitor/releases) [![License](https://img.shields.io/badge/license-Unlicense-blue)](LICENSE) [![Docker](https://img.shields.io/badge/GHCR-amd64%20%7C%20arm64-blue)](https://github.com/jwjp/nginx-monitor/pkgs/container/nginx-monitor)
+
+```mermaid
+flowchart LR
+  N[NGINX stub_status] --> M[nginx-monitor]
+  P[HTTP probes] --> M
+  M --> S[Slack]
+  M --> H[Private history]
+  M --> B[Heartbeat]
+```
+
+Slack 알림 예시
+
+```text
+CRITICAL [nginx] web-01 API https://127.0.0.1/health as api.example.org probe
+2026-12-31T09:00:00.000Z
+502 API https://127.0.0.1/health as api.example.org
+Suggested checks: Possible upstream failure. Check the application and listening port.
+```
+
 오픈소스 NGINX를 위한 작은 Slack 워치독입니다. 로컬 [`stub_status`](https://nginx.org/en/docs/http/ngx_http_stub_status_module.html) 페이지를 주기적으로 읽고, 필요하면 NGINX를 통해 최대 8개 URL을 확인한 뒤, 연결을 버리거나 응답이 멈추거나 설정한 한계를 넘으면 Slack으로 알립니다.
 
 운영 방식은 [pm2-monitor](https://github.com/jwjp/pm2-monitor)와 같습니다. Node.js 프로세스 하나, 환경 변수, cron 스케줄, 반복을 줄인 Slack 알림, 루프백 JSON 상태 엔드포인트입니다.
@@ -242,6 +262,28 @@ sudo systemctl daemon-reload && sudo systemctl enable --now nginx-monitor
 예시 유닛은 `Restart=on-failure`와 권한 없는 사용자를 쓰고, 이력 파일을 쓰는 `/var/lib/nginx-monitor`를 뺀 파일 시스템을 읽기 전용으로 둡니다. `nginx -t`는 NGINX 로그와 키를 열기 위해 보통 root가 필요하므로, 이 유닛에서는 `NGINX_TEST_ENABLED`를 꺼 둡니다. NGINX가 다운된 것이 프로세스의 실패 종료가 되면 안 됩니다.
 
 이미 PM2를 쓰는 호스트에서는 선택적 ecosystem 파일이 같은 Node 프로세스를 `nginx-monitor`라는 이름으로 감독할 수 있습니다.
+
+## v0.10.0 운영 안내
+
+- 기존 웹훅 비밀 파일의 절대 경로를 준비해 `npm run setup`을 실행하거나 .env.example을 확인하세요. 기존 .env는 덮어쓰지 않습니다. `npm run migrate`는 검토용 .env.migrated를 만듭니다. 설치 버전은 `node nginx-monitor.js --version`, 최신 버전은 `npm run version:check`로 확인합니다.
+- PROBE_URL, PROBE_URLS, PROBE_HOSTS 대신 [examples/probes.json](examples/probes.json)을 복사해 `PROBE_CONFIG_FILE`에 지정합니다. 최대 8개가 공통 설정을 상속하며 name, host, expectedStatus, expectedBody, expectedType, expectedHeader, slowMs, timeoutMs, certWarnDays, slo를 개별 지정할 수 있습니다. 루프백 제한과 리다이렉트 금지는 유지합니다. 이름이 바뀌면 새 대상으로 집계합니다.
+- `npm run mute -- --duration 30m --reason maintenance`로 1분부터 30일까지 Slack을 중지합니다. 단위는 m, h, d입니다. `npm run mute:status`와 `npm run unmute`도 서비스와 같은 이력 경로 및 계정으로 실행하세요. 사유는 비공개 .mute 파일에 저장합니다. 수집은 계속하며 해제 감지 후 요약을 보냅니다. Docker에서는 `node nginx-monitor.js --mute --duration 30m`을 사용합니다. 예약 점검도 적용됩니다.
+- `ALERT_AFTER_SECONDS=0`은 지연을 추가하지 않습니다. 양수이면 상태 페이지와 프로브 실패에 경과 시간 조건을 추가합니다. 시계가 뒤로 가면 시간과 카운터 기준을 재설정합니다. SIGHUP은 경고가 있는 설정을 거부합니다. 점검 제안은 `ALERT_HINTS=false`가 기본입니다. `RUNBOOK_URL`, `RUNBOOK_PROBE_URL`, `RUNBOOK_CERT_URL`은 쿼리 없는 HTTPS 주소를 받습니다.
+- `MONITOR_RSS_MB`, `MONITOR_CPU_PERCENT`, `MONITOR_LOOP_DELAY_MS`는 기본 0으로 꺼집니다. CPU는 한 코어를 100%로 계산합니다. 이벤트 루프는 20ms 타이머의 최대 초과 지연을 측정합니다. 시간대 학습은 UTC 평일과 주말을 구분합니다.
+- `SLO_PERCENT` 또는 프로브별 slo로 가용성 목표를 설정합니다. 0은 해제입니다. 다음 수집까지 간격이 `MAX_SAMPLE_GAP_SECONDS`(기본 180초) 이하일 때만 앞선 상태로 시간을 집계합니다. 긴 공백과 미관측 시간은 미확인으로 분리합니다. 시간 기반 가용성에서 점검은 제외합니다. 관측률 95% 미만은 partial입니다. 잔여 허용 시간은 관측 시간에 허용 실패 비율을 곱하고 장애 시간을 뺀 값입니다. 음수는 초과를 뜻합니다. 기존 샘플 통계는 all 행에 남습니다.
+- 상태 레코드는 스키마 버전 1이며 버전 없는 기존 배열도 읽습니다. 롤백 전에 중지하고 설정, 이력, 큐, 음소거 및 일별 파일을 함께 백업하세요. 가속 장애 검사는 `npm run test:soak`, Linux 강제 종료 검사는 `node integration/crash.mjs`로 실행합니다.
+
+### Linux 서비스와 서명 이미지
+
+시스템 Node 22 이상, npm, .env를 준비한 신뢰할 수 있는 체크아웃에서 `sudo sh scripts/service.sh install`을 실행합니다. 새 체크아웃에서 update, 직전 설치로 복귀하려면 rollback, 관리 서비스 제거는 uninstall을 사용합니다. :service로 끝나는 npm 명령도 지원합니다. 설치 위치는 /etc/nginx-monitor/monitor.env, /opt/nginx-monitor/releases, /var/lib/nginx-monitor입니다. nginx-monitor 계정에서 읽을 수 있는 절대 경로를 사용하세요. 제거 시 설정, 릴리스와 데이터는 남습니다.
+
+v0.10.0은 아래의 이전 단일 플랫폼 배포 방식을 대체합니다. Linux amd64와 arm64에서 `ghcr.io/jwjp/nginx-monitor:v0.10.0`을 사용하세요. 배포 전 릴리스 다이제스트를 검증합니다. 릴리스에 각 플랫폼별 체크섬과 CycloneDX SBOM을 첨부합니다. [문제 해결](TROUBLESHOOTING.md), [변경 이력](CHANGELOG.md), [보안 신고](SECURITY.md)를 참고하세요.
+
+```sh
+IMAGE=ghcr.io/jwjp/nginx-monitor:v0.10.0
+gh attestation verify "oci://$IMAGE" --repo jwjp/nginx-monitor
+cosign verify --certificate-identity https://github.com/jwjp/nginx-monitor/.github/workflows/release.yml@refs/heads/main --certificate-oidc-issuer https://token.actions.githubusercontent.com "$IMAGE"
+```
 
 ## v0.6.0 운영 안내
 

@@ -114,7 +114,7 @@ export async function sendSlack(webhookUrl, text, { timeoutMs, blocks = false, f
 export async function saveQueue(file, pending) {
   // Config-test stderr can contain private configuration text.
   const entries = Object.values(pending).map(({ target, kind, at, reason }) => ({
-    target, kind, at, reason: target === 'nginx' ? 'nginx -t failed' : reason,
+    schemaVersion: 1, target, kind, at, reason: target === 'nginx' ? 'nginx -t failed' : reason,
   }));
   await writePrivateJson(file, entries);
 }
@@ -124,7 +124,7 @@ export async function loadQueue(file, config) {
     'nginx', 'nginx-pid', 'nginx-monitor', 'nginx-workers', 'nginx-config', 'dns']);
   const kinds = new Set(['down', 'bad_status_page', 'dropped', 'active', 'waiting', 'reading',
     'writing', 'stall', 'rate_high', 'rate_low', 'rate_anomaly', 'probe', 'slow', 'cert',
-    'capacity', 'hourly', 'workers', 'config_read', 'worker_change', 'dns', 'file_change', 'certificate_change',
+    'rss', 'cpu', 'loop_delay', 'mute_end', 'capacity', 'hourly', 'workers', 'config_read', 'worker_change', 'dns', 'file_change', 'certificate_change',
     'config_test', 'restart', 'lag', 'summary']);
   let pending = {};
   for (const entry of await readHistoryFile(file)) {

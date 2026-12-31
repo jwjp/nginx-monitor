@@ -7,11 +7,23 @@ export function withSnapshot(history, snapshot, maxHistory) {
   return [snapshot, ...history].slice(0, maxHistory);
 }
 
+export function compatible(rows) {
+  if (rows.some((row) => row?.schemaVersion != null && row.schemaVersion !== 1)) {
+    throw Object.assign(new Error('unsupported state schema, upgrade before writing'), { code: 'ESCHEMA' });
+  }
+  return rows;
+}
+
+export function recoverLegacy(error) {
+  if (error.code === 'ESCHEMA') throw error;
+  return [];
+}
+
 export async function readHistoryFile(file, readFileImpl = readFile) {
   try {
     const text = await readFileImpl(file, 'utf8');
     const parsed = JSON.parse(text);
-    return Array.isArray(parsed) ? parsed : [];
+    return compatible(Array.isArray(parsed) ? parsed : []);
   } catch (error) {
     if (error.code === 'ENOENT') return [];
     throw error;
@@ -22,11 +34,11 @@ export async function readSnapshots(file, reader = readFile) {
   try {
     const parsed = JSON.parse(await reader(file, 'utf8'));
     if (!Array.isArray(parsed)) throw new SyntaxError();
-    return parsed;
+    return compatible(parsed);
   } catch (error) {
     if (error.code !== 'ENOENT' && error.name !== 'SyntaxError') throw error;
     if (error.name === 'SyntaxError') console.error('status history is unreadable');
-    return readHistoryFile(file + '.bak', reader).catch(() => []);
+    return readHistoryFile(file + '.bak', reader).catch(recoverLegacy);
   }
 }
 

@@ -75,7 +75,9 @@ export function restoreState(history, config, now) {
 
   const urlKinds = enabledUrlKinds(config);
   const reopen = ({ target, kind }) => {
-    if ((kind === 'workers' && target === 'nginx-workers' && config.minWorkers)
+    if ((target === 'nginx-monitor' && ((kind === 'rss' && config.rssLimit)
+      || (kind === 'cpu' && config.cpuLimit) || (kind === 'loop_delay' && config.loopLimit)))
+      || (kind === 'workers' && target === 'nginx-workers' && config.minWorkers)
       || (kind === 'dns' && target === 'dns' && config.dnsName)
       || (kind === 'config_read' && target === 'nginx-config' && config.configWatch)) {
       restored.checks.set(kind, target);
@@ -89,8 +91,8 @@ export function restoreState(history, config, now) {
     if (probe) {
       const state = restored.extraProbes.get(target) ?? restored;
       if (kind === 'probe') state.probe.open = true;
-      else if (kind === 'slow' && config.probeSlowMs > 0) state.slow.open = true;
-      else if (kind === 'cert' && new URL(probe.url).protocol === 'https:' && config.certWarnDays > 0) state.cert.open = true;
+      else if (kind === 'slow' && probe.slowMs > 0) state.slow.open = true;
+      else if (kind === 'cert' && new URL(probe.url).protocol === 'https:' && probe.certWarnDays > 0) state.cert.open = true;
       else return false;
       return true;
     }

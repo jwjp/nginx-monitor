@@ -9,6 +9,27 @@ permissions:
   contents: read
 
 jobs:
+  reliability:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24
+      - run: npm ci && node integration/crash.mjs && npm run test:soak
+      - name: Exercise systemd lifecycle on disposable runner
+        run: |
+          sh -n scripts/service.sh
+          echo 'SLACK_WEBHOOK_URL=https://hooks.slack.com/services/mock' > .env
+          echo 'STATUS_URL=http://127.0.0.1:9999/nginx_status' >> .env
+          echo 'ALERT_AFTER_SAMPLES=1000' >> .env
+          sudo env PATH="$PATH" sh scripts/service.sh install
+          curl -fsS http://127.0.0.1:3032/healthz
+          sudo env PATH="$PATH" sh scripts/service.sh update
+          sudo sh scripts/service.sh rollback
+          curl -fsS http://127.0.0.1:3032/healthz
+          sudo sh scripts/service.sh uninstall
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 10
