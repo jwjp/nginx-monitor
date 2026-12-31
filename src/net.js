@@ -21,3 +21,15 @@ export function displayUrl(value) {
     return 'invalid URL';
   }
 }
+
+export async function heartbeat(url, fetchImpl = globalThis.fetch) {
+  try {
+    const response = await fetchImpl(url, {
+      method: 'GET', redirect: 'manual', signal: AbortSignal.timeout(5000),
+    });
+    await response.body?.cancel();
+    return response.ok;
+  } catch {
+    return false;
+  }
+}

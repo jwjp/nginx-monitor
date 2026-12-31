@@ -12,6 +12,8 @@ import {
   runCycle,
 } from '../nginx-monitor.js';
 import { restoreState } from '../src/restore.js';
+import { loadQueue, saveQueue } from '../src/slack.js';
+import { summarize } from '../src/summary.js';
 
 function page(active, accepts, handled, requests) {
   return `Active connections: ${active}
@@ -150,6 +152,7 @@ async function withStatus(options, run) {
   const statusUrl = `http://127.0.0.1:${stub.port}/nginx_status`;
   if (options.pid) await writeFile(pidFile, '42\n');
   const env = {
+    ...options.env,
     SLACK_WEBHOOK_URL: 'https://hooks.slack.com/services/T/B/X',
     STATUS_URL: statusUrl,
     STATUS_LOG_FILE: historyFile,
@@ -188,6 +191,89 @@ async function withStatus(options, run) {
     await rm(dir, { recursive: true, force: true });
   }
 }
+
+test('a fresh context drains a persisted incident before recovery', async () => {
+  await withStatus({ env: { PERSIST_SLACK_QUEUE: 'true' } }, async ({
+    ctx, setStatus, setFailSlack, slack, advance, historyFile,
+  }) => {
+    setStatus(503);
+    setFailSlack(true);
+    await runCycle(ctx);
+    const file = historyFile + '.queue';
+    assert.equal((await readFile(file, 'utf8')).includes('hooks.slack.com'), false);
+    advance();
+    const fresh = createContext(ctx.config, {
+      now: ctx.now, fetchImpl: ctx.fetchImpl,
+      ...restoreState(JSON.parse(await readFile(historyFile)), ctx.config, ctx.now()),
+      undelivered: await loadQueue(file, ctx.config),
+    });
+    setStatus(200);
+    setFailSlack(false);
+    await runCycle(fresh);
+    assert.match(slack[0], /HTTP 503.*\ndelivered late/);
+    assert.match(slack[1], /down recovered/);
+    assert.deepEqual(await loadQueue(file, ctx.config), {});
+    await saveQueue(file, { test: { target: 'nginx', kind: 'config_test', reason: 'secret stderr', at: ctx.now() } });
+    assert.doesNotMatch(await readFile(file, 'utf8'), /secret/);
+  });
+});
+
+test('maintenance pauses deliveries while history and heartbeat continue', async () => {
+  const env = { MAINTENANCE_WINDOW: '23:55-00:01', HEARTBEAT_URL: 'https://example.org/secret' };
+  await withStatus({ env }, async ({ ctx, slack, historyFile, setStatus, advance }) => {
+    const fetch = ctx.fetchImpl;
+    const calls = [];
+    ctx.fetchImpl = (url, options) => {
+      if (url !== env.HEARTBEAT_URL) return fetch(url, options);
+      calls.push(options);
+      return new Response(null, { status: 302 });
+    };
+    setStatus(503);
+    ctx.summaryDue = true;
+    await runCycle(ctx);
+    assert.equal(slack.length, 0);
+    const history = await readFile(historyFile, 'utf8');
+    assert.equal(JSON.parse(history)[0].maintenance, true);
+    assert.doesNotMatch(history, /secret/);
+    advance();
+    await runCycle(ctx);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].redirect, 'manual');
+    assert.match(slack[0], /HTTP 503/);
+    assert.match(slack[1], /summary/);
+    ctx.historyFs = { readFile: async () => { throw new Error('disk failed'); } };
+    await assert.rejects(runCycle(ctx), /disk failed/);
+    assert.equal(calls.length, 2);
+  });
+});
+
+test('virtual hosts have independent incidents, history, summaries and recovery', async () => {
+  let failed = true;
+  const server = await listen((req, res) => {
+    res.writeHead(failed && req.headers.host === 'b.test' ? 500 : 200);
+    res.end();
+  });
+  const url = `http://127.0.0.1:${server.port}/health`;
+  const env = { PROBE_URL: url, PROBE_URLS: url + '?secret=1', PROBE_HOSTS: 'a.test,b.test' };
+  try {
+    await withStatus({ env }, async ({ ctx, historyFile, slack, advance }) => {
+      await runCycle(ctx);
+      const history = JSON.parse(await readFile(historyFile));
+      assert.deepEqual(history[0].probes.map((probe) => probe.ok), [true, false]);
+      assert.equal(history[0].probe.ok, true);
+      assert.equal(slack.length, 1);
+      assert.doesNotMatch(JSON.stringify([history, slack]), /secret/);
+      assert.match(summarize(history, ctx.now()), /as b.test: 0\/1 ok/);
+      Object.assign(ctx, restoreState(history, ctx.config, ctx.now()));
+      failed = false;
+      advance();
+      await runCycle(ctx);
+      assert.match(slack[1], /as b.test probe recovered/);
+    });
+  } finally {
+    await server.close();
+  }
+});
 
 test('a skipped cycle is reported by the next completed cycle and then recovers', async () => {
   await withStatus(async ({ ctx, slack, historyFile, advance }) => {

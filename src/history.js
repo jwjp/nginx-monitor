@@ -32,13 +32,17 @@ export async function writeHistory(file, snapshot, maxHistory, fs = {
   }
 
   const next = withSnapshot(history, snapshot, maxHistory);
+  await writePrivateJson(file, next, fs);
+}
+
+export async function writePrivateJson(file, value, fs = { writeFile, rename, unlink }) {
   const tmp = path.join(
     path.dirname(file),
     `${path.basename(file)}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`,
   );
   try {
     // The whole file is rewritten every cycle, so it is stored without indentation.
-    await fs.writeFile(tmp, `${JSON.stringify(next)}\n`);
+    await fs.writeFile(tmp, `${JSON.stringify(value)}\n`, { mode: 0o600, flag: 'wx' });
     await fs.rename(tmp, file);
   } catch (error) {
     await fs.unlink(tmp).catch(() => {});

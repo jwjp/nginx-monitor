@@ -1,5 +1,4 @@
 import { initialCondition, initialPidState, initialUrlState } from './decide.js';
-import { displayUrl } from './net.js';
 
 // After a longer gap the counters may have reset and grown past the old
 // values, so an old snapshot is not a safe baseline.
@@ -17,6 +16,7 @@ function enabledUrlKinds(config) {
     ...(config.readingConnectionsThreshold > 0 ? ['reading'] : []),
     ...(config.writingConnectionsThreshold > 0 ? ['writing'] : []),
     ...(config.requestStallEnabled ? ['stall'] : []),
+    ...(config.anomalyFactor > 1 ? ['rate_anomaly'] : []),
     ...(config.requestRateMax > 0 ? ['rate_high'] : []),
     ...(config.requestRateMin > 0 ? ['rate_low'] : []),
   ]);
@@ -56,6 +56,7 @@ export function restoreState(history, config, now) {
   ]));
   const pidSnapshot = snapshots.find(({ snapshot }) => Number.isSafeInteger(snapshot.masterPid));
   const restored = {
+    extraProbes: extraProbeStates(config),
     urlStates,
     probe: initialCondition(),
     slow: initialCondition(),
@@ -75,10 +76,12 @@ export function restoreState(history, config, now) {
       urlStates.get(target).open[kind] = true;
       return true;
     }
-    if (config.probeUrl && target === displayUrl(config.probeUrl)) {
-      if (kind === 'probe') restored.probe.open = true;
-      else if (kind === 'slow' && config.probeSlowMs > 0) restored.slow.open = true;
-      else if (kind === 'cert' && config.certWarnDays > 0) restored.cert.open = true;
+    const probe = config.probes.find((entry) => entry.target === target);
+    if (probe) {
+      const state = restored.extraProbes.get(target) ?? restored;
+      if (kind === 'probe') state.probe.open = true;
+      else if (kind === 'slow' && config.probeSlowMs > 0) state.slow.open = true;
+      else if (kind === 'cert' && new URL(probe.url).protocol === 'https:' && config.certWarnDays > 0) state.cert.open = true;
       else return false;
       return true;
     }
@@ -103,4 +106,10 @@ export function restoreState(history, config, now) {
     restored.openedAt[`${item.target}::${item.kind}`] = since <= now ? since : latest.at;
   }
   return restored;
+}
+
+export function extraProbeStates(config) {
+  return new Map(config.probes.slice(1).map(({ target }) => [target, {
+    probe: initialCondition(), slow: initialCondition(), cert: initialCondition(),
+  }]));
 }

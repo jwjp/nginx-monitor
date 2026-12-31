@@ -1,4 +1,5 @@
 import { hostname } from 'node:os';
+import { displayUrl } from './net.js';
 import cron from 'node-cron';
 import { parseAcceptedStatuses } from './probe.js';
 
@@ -180,12 +181,16 @@ function counterHost(value) {
 // probe counts for its own origin, or else for every status URL on its host.
 export function ownRequestCounts(statusUrls, probeUrl) {
   const origin = (value) => new URL(value).origin;
-  const probeHasStatusUrl = probeUrl && statusUrls.some((url) => origin(url) === origin(probeUrl));
-  const key = probeHasStatusUrl ? origin : counterHost;
+  const probes = [].concat(probeUrl ?? []);
+  const keys = probes.map((probe) => {
+    const probeHasStatusUrl = statusUrls.some((url) => origin(url) === origin(probe));
+    const key = probeHasStatusUrl ? origin : counterHost;
+    return (url) => key(url) === key(probe);
+  });
   return Object.fromEntries(statusUrls.map((url) => {
     const polls = statusUrls.filter((other) => origin(other) === origin(url)).length;
-    const probes = probeUrl && key(url) === key(probeUrl) ? 1 : 0;
-    return [url, polls + probes];
+    const matches = keys.filter((matchesUrl) => matchesUrl(url)).length;
+    return [url, polls + matches];
   }));
 }
 
@@ -222,6 +227,34 @@ function normalizeHost(host) {
   return host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
 }
 
+function readWindow(env) {
+  const value = readString(env, 'MAINTENANCE_WINDOW', null);
+  if (!value) return null;
+  const times = value.split('-');
+  if (times.length !== 2 || times[0] === times[1]
+    || !times.every((time) => /^([01]\d|2[0-3]):[0-5]\d$/.test(time))) {
+    throw new ConfigError('MAINTENANCE_WINDOW needs distinct HH:MM-HH:MM times.');
+  }
+  return times;
+}
+
+export function inMaintenance(config, at) {
+  if (!config.maintenanceWindow) return false;
+  const [start, end] = config.maintenanceWindow;
+  const time = new Intl.DateTimeFormat('en-GB', {
+    timeZone: config.cronTimezone, hourCycle: 'h23', hour: '2-digit', minute: '2-digit',
+  }).format(at);
+  return start < end ? time >= start && time < end : time >= start || time < end;
+}
+
+function readHeartbeat(env) {
+  const value = readString(env, 'HEARTBEAT_URL', null);
+  if (!value) return null;
+  validateFetchUrl(value, { allowRemote: true, label: 'HEARTBEAT_URL' });
+  if (new URL(value).protocol !== 'https:') throw new ConfigError('HEARTBEAT_URL requires HTTPS.');
+  return value;
+}
+
 export function loadConfig(env) {
   const warnings = [];
   const slackWebhookUrl = readString(env, 'SLACK_WEBHOOK_URL', '');
@@ -243,10 +276,23 @@ export function loadConfig(env) {
   assertTimezone(cronTimezone);
 
   const allowRemoteProbe = readBoolean(env, 'ALLOW_REMOTE_PROBE', DEFAULTS.allowRemoteProbe, warnings);
-  const probeRaw = readString(env, 'PROBE_URL', '');
-  const probeUrl = probeRaw === ''
-    ? null
-    : validateFetchUrl(probeRaw, { allowRemote: allowRemoteProbe, label: 'PROBE_URL' });
+  const urls = [readString(env, 'PROBE_URL', ''), ...readString(env, 'PROBE_URLS', '').split(',')]
+    .map((url) => url.trim()).filter(Boolean);
+  const hosts = readString(env, 'PROBE_HOSTS', '').split(',').map((host) => host.trim()).filter(Boolean);
+  if (urls.length > 8 || (hosts.length && hosts.length !== urls.length)) {
+    throw new ConfigError('Use up to eight probes and one PROBE_HOSTS entry per probe.');
+  }
+  const fallbackHost = readProbeHost(env);
+  const probes = urls.map((url, index) => {
+    validateFetchUrl(url, { allowRemote: allowRemoteProbe, label: 'PROBE_URL' });
+    const host = hosts.length ? readProbeHost({ PROBE_HOST: hosts[index] === '-' ? '' : hosts[index] }) : fallbackHost;
+    const target = displayUrl(url) + (hosts.length && host ? ' as ' + host : '');
+    return { url, host, target };
+  });
+  if (new Set(probes.map((probe) => probe.target)).size !== probes.length) {
+    throw new ConfigError('Probe targets must be distinct after removing queries and fragments.');
+  }
+  const probeUrl = probes[0]?.url ?? null;
 
   const probeSpec = readString(env, 'PROBE_ACCEPTED_STATUSES', DEFAULTS.probeAcceptedStatuses);
   let probeAcceptedStatuses;
@@ -256,18 +302,18 @@ export function loadConfig(env) {
     throw new ConfigError('PROBE_ACCEPTED_STATUSES must be a status, a list, or a range.');
   }
 
-  const probeHost = readProbeHost(env);
+  const probeHost = probes[0]?.host ?? null;
   const probeTimeoutMs = readTimeout(env, 'PROBE_TIMEOUT_MS', DEFAULTS.probeTimeoutMs, warnings);
   const probeSlowMs = readNumber(env, 'PROBE_SLOW_MS', DEFAULTS.probeSlowMs, warnings);
   const certWarnDays = readNumber(env, 'CERT_WARN_DAYS', DEFAULTS.certWarnDays, warnings);
   if (probeSlowMs > 0 && probeSlowMs >= probeTimeoutMs) {
     warnings.push('PROBE_SLOW_MS is not below PROBE_TIMEOUT_MS, so it never alerts');
   }
-  if (certWarnDays > 0 && !probeUrl?.toLowerCase().startsWith('https:')) {
+  if (certWarnDays > 0 && !urls.some((url) => new URL(url).protocol === 'https:')) {
     warnings.push('CERT_WARN_DAYS needs an https PROBE_URL, so it never alerts');
   }
 
-  const ownRequestsByUrl = ownRequestCounts(statusUrls, probeUrl);
+  const ownRequestsByUrl = ownRequestCounts(statusUrls, urls);
   const host = normalizeHost(readString(env, 'HOST', DEFAULTS.host));
 
   return {
@@ -289,6 +335,12 @@ export function loadConfig(env) {
     alertAfterSamples: readCount(env, 'ALERT_AFTER_SAMPLES', DEFAULTS.alertAfterSamples, warnings),
     recoverAfterSamples: readCount(env, 'RECOVER_AFTER_SAMPLES', DEFAULTS.recoverAfterSamples, warnings),
     ownRequestsByUrl,
+    probes,
+    maintenanceWindow: readWindow(env),
+    heartbeatUrl: readHeartbeat(env),
+    persistQueue: readBoolean(env, 'PERSIST_SLACK_QUEUE', false, warnings),
+    anomalyFactor: readNumber(env, 'REQUEST_ANOMALY_FACTOR', 0, warnings, (n) => n === 0 || n > 1),
+    anomalyMin: readNumber(env, 'REQUEST_ANOMALY_MIN_RPS', 1, warnings),
     probeUrl,
     probeHost,
     probeTimeoutMs,

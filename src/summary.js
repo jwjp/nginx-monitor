@@ -16,12 +16,12 @@ function summarizeUrl(url, records) {
     + `requests ${total('requests')}, dropped ${Math.max(0, total('dropped'))}, restarts ${restarts}`;
 }
 
-function summarizeProbes(probes) {
+function summarizeProbes(target, probes) {
   const ok = probes.filter((probe) => probe.ok).length;
   const times = probes.map((probe) => probe.durationMs)
     .filter((ms) => Number.isFinite(ms) && ms >= 0)
     .sort((a, b) => a - b);
-  const result = `probe: ${ok}/${probes.length} ok`;
+  const result = `probe${target ? ' ' + target : ''}: ${ok}/${probes.length} ok`;
   if (!times.length) return `${result}, no response times`;
   const p95 = times[Math.ceil(times.length * 0.95) - 1];
   return `${result}, p95 ${p95} ms, slowest ${times.at(-1)} ms`;
@@ -48,8 +48,16 @@ export function summarize(history, now) {
   const lines = [`last 24h: ${snapshots.length} cycles`];
   for (const [url, records] of byUrl) lines.push(summarizeUrl(url, records));
 
-  const probes = snapshots.map((snapshot) => snapshot.probe).filter((probe) => typeof probe?.ok === 'boolean');
-  if (probes.length) lines.push(summarizeProbes(probes));
+  const byProbe = new Map();
+  for (const snapshot of snapshots) {
+    for (const probe of Array.isArray(snapshot.probes) ? snapshot.probes : [snapshot.probe]) {
+      if (typeof probe?.ok !== 'boolean') continue;
+      const target = typeof probe.target === 'string' ? probe.target : '';
+      if (!byProbe.has(target)) byProbe.set(target, []);
+      byProbe.get(target).push(probe);
+    }
+  }
+  for (const [target, probes] of byProbe) lines.push(summarizeProbes(target, probes));
   for (const [field, label] of [['configTestOk', 'nginx -t'], ['pidCheckOk', 'pid file']]) {
     const failures = snapshots.filter((snapshot) => snapshot[field] === false).length;
     if (failures) lines.push(`${label} failures: ${failures}`);

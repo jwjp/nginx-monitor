@@ -1,0 +1,6 @@
+**
+!package.json
+!package-lock.json
+!nginx-monitor.js
+!src/
+!src/**

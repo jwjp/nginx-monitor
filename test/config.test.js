@@ -5,13 +5,37 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ConfigError, loadConfig, ownRequestCounts, validateFetchUrl } from '../src/config.js';
+import { ConfigError, inMaintenance, loadConfig, ownRequestCounts, validateFetchUrl } from '../src/config.js';
 
 const WEBHOOK = 'https://hooks.slack.com/services/T/B/X';
 
 function env(overrides = {}) {
   return { SLACK_WEBHOOK_URL: WEBHOOK, ...overrides };
 }
+
+test('guards every probe and counts requests from all matching probes', () => {
+  const cfg = loadConfig(env({ PROBE_URLS: 'http://localhost/a,https://127.0.0.1/b' }));
+  assert.equal(cfg.ownRequestsByUrl[cfg.statusUrls[0]], 3);
+  for (const overrides of [
+    { PROBE_URLS: 'http://localhost/,https://example.org' },
+    { PROBE_URLS: 'https://user@example.org', ALLOW_REMOTE_PROBE: 'true' },
+    { PROBE_URLS: 'http://localhost/?a,http://localhost/?b' },
+    { PROBE_URLS: Array.from({ length: 9 }, (_, i) => 'http://localhost/' + i).join(',') },
+    { PROBE_URLS: 'http://localhost', PROBE_HOSTS: 'a,b' },
+    { PROBE_URLS: 'http://localhost', PROBE_HOSTS: 'bad/name' },
+    { HEARTBEAT_URL: 'http://example.org' },
+    { HEARTBEAT_URL: 'https://user@example.org' },
+    { MAINTENANCE_WINDOW: '00:00-24:00' },
+    { MAINTENANCE_WINDOW: '00:00-00:00' },
+  ]) assert.throws(() => loadConfig(env(overrides)), ConfigError);
+});
+
+test('maintenance uses local time with inclusive start and exclusive end', () => {
+  const cfg = loadConfig(env({ CRON_TIMEZONE: 'Asia/Seoul', MAINTENANCE_WINDOW: '09:00-10:00' }));
+  assert.equal(inMaintenance(cfg, 0), true);
+  assert.equal(inMaintenance(cfg, 3600000), false);
+  assert.equal(inMaintenance(loadConfig(env()), 0), false);
+});
 
 test('accepts loopback status URLs and rejects a public host, userinfo, and a remote probe', () => {
   assert.equal(loadConfig(env({ STATUS_URL: 'http://127.0.0.1/nginx_status' })).statusUrls[0], 'http://127.0.0.1/nginx_status');
