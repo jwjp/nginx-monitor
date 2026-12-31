@@ -412,6 +412,7 @@ export function loadConfig(env) {
     ownRequestsByUrl,
     runbooks: { general: runbook(env, 'RUNBOOK_URL'), probe: runbook(env, 'RUNBOOK_PROBE_URL'), cert: runbook(env, 'RUNBOOK_CERT_URL') },
     hints: readBoolean(env, 'ALERT_HINTS', false, warnings),
+    alertDelayMs: readNumber(env, 'ALERT_AFTER_SECONDS', 0, warnings) * 1000,
     slo: readNumber(env, 'SLO_PERCENT', 0, warnings, (n) => n <= 100),
     gapSeconds: readNumber(env, 'MAX_SAMPLE_GAP_SECONDS', 180, warnings, (n) => n > 0),
     rssLimit: readNumber(env, 'MONITOR_RSS_MB', 0, warnings),

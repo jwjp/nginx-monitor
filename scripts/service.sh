@@ -33,13 +33,17 @@ old=$(readlink "$base/current" || true)
 if [ "$action" = rollback ]; then
   next=$(readlink "$base/previous")
 else
-  test -x /usr/bin/node
+  node_bin=$(command -v node) || { echo 'Node 22+ is required in the installation PATH' >&2; exit 1; }
+  case "$node_bin" in
+    *[!a-zA-Z0-9_./-]*) echo 'Use a system Node path without special characters' >&2; exit 1 ;;
+  esac
+  "$node_bin" -e "if (parseInt(process.versions.node) < 22) process.exit(1)"
   next=$(mktemp -d "$base/releases/build.XXXXXXXX")
   chmod 0755 "$next"
   cp nginx-monitor.js package.json package-lock.json "$next/"
   cp -R src "$next/"
-  cp examples/nginx-monitor.service "$next/unit"
-  (cd "$next" && npm ci --omit=dev --ignore-scripts && /usr/bin/node --check nginx-monitor.js)
+  sed "s|ExecStart=/usr/bin/node |ExecStart=$node_bin |" examples/nginx-monitor.service > "$next/unit"
+  (cd "$next" && npm ci --omit=dev --ignore-scripts && "$node_bin" --check nginx-monitor.js)
 fi
 test -f "$next/unit"
 switch_release() {
@@ -57,6 +61,7 @@ systemctl enable nginx-monitor.service
 if systemctl restart nginx-monitor.service && sleep 3 && systemctl is-active --quiet nginx-monitor.service; then
   if [ -n "$old" ]; then ln -sfn "$old" "$base/previous"; fi
 else
+  systemctl status nginx-monitor.service --no-pager --lines=0 || true
   if [ -n "$old" ]; then
     switch_release "$old"
     systemctl restart nginx-monitor.service

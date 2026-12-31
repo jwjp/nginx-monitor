@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { access, readFile, stat } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import path from 'node:path';
-import { changeMute, diagnostics, readMute, resourceEvents } from './src/operations.js';
+import { changeMute, delayedSettings, diagnostics, readMute, resourceEvents } from './src/operations.js';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import cron from 'node-cron';
@@ -246,7 +246,9 @@ async function runCycleBody(ctx) {
       config.droppedConnectionsMin,
       (url) => fetchStubStatus(url, fetchOptions),
     );
-    const decided = decideUrl(state, observation, config, at);
+    const settings = delayedSettings(state, config, !maintenance && observation.type !== 'ok', at);
+    const decided = decideUrl(state, observation, settings, at);
+    decided.state.failedSince = state.failedSince;
     if (maintenance) {
       state.lastGood = decided.state.lastGood;
       state.missedCycles = decided.state.missedCycles;
@@ -274,7 +276,9 @@ async function runCycleBody(ctx) {
         state[kind] = { ...initialCondition(), open: state[kind].open };
         continue;
       }
-      const decided = decide(state[kind], result, settings, at);
+      const limits = kind === 'probe' ? delayedSettings(state[kind], settings, !result.ok, at) : settings;
+      const decided = decide(state[kind], result, limits, at);
+      if (kind === 'probe') decided.state.failedSince = state[kind].failedSince;
       state[kind] = decided.state;
       events.push(...decided.events);
     }

@@ -2,6 +2,17 @@ import { readFile } from 'node:fs/promises';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { writePrivateJson } from './history.js';
 
+export function delayedSettings(state, config, failing, at) {
+  if (!config.alertDelayMs) return config;
+  if (!failing) {
+    state.failedSince = null;
+    return config;
+  }
+  if (state.failedSince == null || state.failedSince > at) state.failedSince = at;
+  return at - state.failedSince < config.alertDelayMs
+    ? { ...config, alertAfterSamples: Infinity } : config;
+}
+
 export async function readMute(file, at) {
   try {
     const item = JSON.parse(await readFile(file + '.mute', 'utf8'));

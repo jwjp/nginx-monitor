@@ -118,3 +118,21 @@ test('reload keeps last valid settings and suggested actions use the configured 
   assert.equal(events[0].kind, 'rss');
   assert.throws(() => loadConfig({ ...env, RUNBOOK_URL: 'https://example.org/?secret=x' }));
 });
+
+test('a failure needs consecutive samples and elapsed time after a backward clock step', async (t) => {
+  const file = await temp(t);
+  let now = 60000;
+  let calls = 0;
+  const config = loadConfig({ ...env, STATUS_LOG_FILE: file, ALERT_AFTER_SECONDS: '60', ALERT_AFTER_SAMPLES: '2' });
+  const ctx = createContext(config, {
+    now: () => now, fetchImpl: async (url) => {
+      if (url === env.SLACK_WEBHOOK_URL) calls++;
+      return new Response('', { status: url === env.SLACK_WEBHOOK_URL ? 200 : 503 });
+    },
+  });
+  for (now of [60000, 30000, 80000]) await runCycle(ctx);
+  assert.equal(calls, 0);
+  now = 90000;
+  await runCycle(ctx);
+  assert.equal(calls, 1);
+});
