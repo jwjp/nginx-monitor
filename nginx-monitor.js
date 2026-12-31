@@ -2,7 +2,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import cron from 'node-cron';
-import { isLoopbackHost, loadConfig } from './src/config.js';
+import { inMaintenance, isLoopbackHost, loadConfig } from './src/config.js';
 import {
   decideCert,
   decideConfigTest,
@@ -18,15 +18,17 @@ import {
   initialUrlState,
 } from './src/decide.js';
 import { readHistoryFile, writeHistory } from './src/history.js';
-import { restoreState } from './src/restore.js';
+import { extraProbeStates, restoreState } from './src/restore.js';
 import { readPidFile, runNginxTest } from './src/nginx-cmd.js';
-import { displayUrl } from './src/net.js';
+import { heartbeat } from './src/net.js';
 import { fetchProbe } from './src/probe.js';
 import {
   describeSlackError,
   formatAlert,
   gateAlert,
   orderDeliveries,
+  loadQueue,
+  saveQueue,
   queueKey,
   queueUndelivered,
   sendSlack,
@@ -39,6 +41,7 @@ export function createContext(config, overrides = {}) {
   return {
     config,
     urlStates: new Map(config.statusUrls.map((url) => [url, initialUrlState()])),
+    extraProbes: extraProbeStates(config),
     probe: initialCondition(),
     slow: initialCondition(),
     cert: initialCondition(),
@@ -66,7 +69,7 @@ function reopen(ctx, event) {
   if (event.scope === 'url') {
     ctx.urlStates.get(event.url).open[event.kind] = true;
   }
-  if (PROBE_KINDS.includes(event.scope)) ctx[event.scope].open = true;
+  if (PROBE_KINDS.includes(event.scope)) (ctx.extraProbes.get(event.target) ?? ctx)[event.scope].open = true;
   if (event.scope === 'nginx-test') ctx.configTestOpen = true;
   if (event.scope === 'pid') ctx.pidState.open = true;
   if (event.scope === 'monitor') ctx.lagOpen = true;
@@ -83,8 +86,11 @@ export function openConditions(ctx) {
       if (isOpen) open.push({ target: url, kind });
     }
   }
-  for (const kind of PROBE_KINDS) {
-    if (ctx[kind].open) open.push({ target: displayUrl(ctx.config.probeUrl), kind });
+  for (const { target } of ctx.config.probes) {
+    const state = ctx.extraProbes.get(target) ?? ctx;
+    for (const kind of PROBE_KINDS) {
+      if (state[kind].open) open.push({ target, kind });
+    }
   }
   if (ctx.configTestOpen) open.push({ target: 'nginx', kind: 'config_test' });
   if (ctx.pidState.open) open.push({ target: 'nginx-pid', kind: 'config_test' });
@@ -102,6 +108,9 @@ export async function runCycle(ctx) {
   ctx.cycleStartedAt = ctx.now();
   try {
     await runCycleBody(ctx);
+    if (!ctx.config.runOnce && ctx.config.heartbeatUrl && !await heartbeat(ctx.config.heartbeatUrl, ctx.fetchImpl)) {
+      console.warn('heartbeat failed');
+    }
     ctx.lastCycleFailed = false;
   } catch (error) {
     ctx.lastCycleFailed = true;
@@ -140,10 +149,11 @@ function trackOpenedAt(ctx, events) {
 async function runCycleBody(ctx) {
   const at = ctx.now();
   const { config } = ctx;
+  const maintenance = inMaintenance(config, at);
   const skipped = ctx.skippedCycles;
   ctx.skippedCycles = 0;
   const lag = decideLag(ctx.lagOpen, skipped, config.skippedCyclesMin);
-  ctx.lagOpen = lag.open;
+  if (!maintenance) ctx.lagOpen = lag.open;
   const events = [...lag.events];
   const statuses = [];
   const fetchOptions = { timeoutMs: config.statusTimeoutMs, fetchImpl: ctx.fetchImpl };
@@ -158,38 +168,46 @@ async function runCycleBody(ctx) {
       (url) => fetchStubStatus(url, fetchOptions),
     );
     const decided = decideUrl(state, observation, config, at);
-    ctx.urlStates.set(observation.url, decided.state);
+    if (maintenance) {
+      state.lastGood = decided.state.lastGood;
+      state.missedCycles = decided.state.missedCycles;
+      state.quietSamples = 0;
+      state.failStreak = {};
+      state.clearStreak = {};
+    } else {
+      ctx.urlStates.set(observation.url, decided.state);
+    }
     statuses.push(decided.record);
     events.push(...decided.events);
   }
 
-  let probe = null;
-  if (config.probeUrl) {
-    const result = await fetchProbe(config.probeUrl, {
-      timeoutMs: config.probeTimeoutMs,
-      ranges: config.probeAcceptedStatuses,
-      host: config.probeHost,
-    });
-    const decided = decideProbe(ctx.probe, result, config);
-    ctx.probe = decided.state;
-    const slow = decideSlow(ctx.slow, result, config);
-    ctx.slow = slow.state;
-    const cert = decideCert(ctx.cert, result, config, at);
-    ctx.cert = cert.state;
-    probe = {
-      ok: result.ok,
-      status: result.status,
-      durationMs: result.durationMs ?? null,
+  const results = await Promise.all(config.probes.map(({ url, host }) => fetchProbe(url, {
+    timeoutMs: config.probeTimeoutMs, ranges: config.probeAcceptedStatuses, host,
+  })));
+  const probes = results.map((result, index) => {
+    const { url, host, target } = config.probes[index];
+    const settings = { ...config, probeUrl: url, probeHost: host, probeTarget: target };
+    const state = ctx.extraProbes.get(target) ?? ctx;
+    for (const [kind, decide] of [['probe', decideProbe], ['slow', decideSlow], ['cert', decideCert]]) {
+      if (maintenance) {
+        state[kind] = { ...initialCondition(), open: state[kind].open };
+        continue;
+      }
+      const decided = decide(state[kind], result, settings, at);
+      state[kind] = decided.state;
+      events.push(...decided.events);
+    }
+    return {
+      target, ok: result.ok, status: result.status, durationMs: result.durationMs ?? null,
       certExpiresAt: result.certExpiresAt == null ? null : new Date(result.certExpiresAt).toISOString(),
     };
-    events.push(...decided.events, ...slow.events, ...cert.events);
-  }
+  });
 
   let configTestOk = null;
   if (config.nginxTestEnabled) {
     const result = await runNginxTest(config.nginxBin, { execFileImpl: ctx.execFileImpl });
     const decided = decideConfigTest(ctx.configTestOpen, result);
-    ctx.configTestOpen = decided.open;
+    if (!maintenance) ctx.configTestOpen = decided.open;
     configTestOk = result.ok;
     events.push(...decided.events);
   }
@@ -199,13 +217,13 @@ async function runCycleBody(ctx) {
   if (config.nginxPidFile) {
     const result = await readPidFile(config.nginxPidFile, ctx.readFileImpl);
     const decided = decidePid(ctx.pidState, result);
-    ctx.pidState = decided.state;
+    ctx.pidState = maintenance ? { ...ctx.pidState, pid: decided.state.pid } : decided.state;
     pidCheckOk = decided.pidCheckOk;
     masterPid = decided.masterPid;
     events.push(...decided.events);
   }
 
-  if (ctx.summaryDue) {
+  if (ctx.summaryDue && !maintenance) {
     ctx.summaryDue = false;
     const history = await readHistoryFile(config.statusLogFile, ctx.historyFs?.readFile).catch(() => []);
     events.push({
@@ -216,10 +234,11 @@ async function runCycleBody(ctx) {
     });
   }
 
-  const merged = mergeRestarts(events);
+  const merged = maintenance ? [] : mergeRestarts(events);
   for (const event of merged) event.at ??= at;
   trackOpenedAt(ctx, merged);
-  const ordered = orderDeliveries(merged, ctx.undelivered);
+  if (Object.keys(ctx.undelivered).length) ctx.queueDirty = true;
+  const ordered = maintenance ? [] : orderDeliveries(merged, ctx.undelivered);
   const holdRecovery = new Set();
   let sentCount = 0;
   let slackUnavailable = false;
@@ -277,15 +296,22 @@ async function runCycleBody(ctx) {
   }
   if (deferred > 0) console.error(`slack unavailable; deferred ${deferred} more message(s) to the next cycle`);
 
+  const undelivered = Object.keys(ctx.undelivered).length;
+  if (config.persistQueue && !config.runOnce && !maintenance && (ctx.queueDirty || undelivered)) {
+    await saveQueue(config.statusLogFile + '.queue', ctx.undelivered);
+    ctx.queueDirty = false;
+  }
   await writeHistory(config.statusLogFile, {
     timestamp: new Date(at).toISOString(),
     statuses,
-    probe,
+    probe: probes[0] ?? null,
+    probes,
+    maintenance,
     configTestOk,
     pidCheckOk,
     masterPid,
     skippedCycles: skipped,
-    undelivered: Object.keys(ctx.undelivered).length,
+    undelivered,
     open: openConditions(ctx),
   }, config.maxHistory, ctx.historyFs);
 
@@ -297,6 +323,9 @@ function logStartup(config) {
   console.log(`monitor name ${config.monitorName}`);
   console.log(`schedule ${config.cronSchedule} timezone ${config.cronTimezone}`);
   console.log(`status urls ${config.statusUrls.join(', ')}`);
+  console.log('probes', config.probes.length, 'heartbeat', Boolean(config.heartbeatUrl),
+    'persistent queue', config.persistQueue, 'maintenance', config.maintenanceWindow?.join('-') ?? 'off',
+    'anomaly factor', config.anomalyFactor, 'minimum rps', config.anomalyMin);
   const probe = config.probeUrl ? 'on' : 'off';
   const nginxTest = config.nginxTestEnabled ? 'on' : 'off';
   const pid = config.nginxPidFile ? 'on' : 'off';
@@ -420,7 +449,16 @@ export async function start(env = process.env, signalOptions = {}) {
   logStartup(config);
   const ctx = createContext(config);
   // RUN_ONCE is a smoke test, so it reports what it sees without earlier state.
-  if (!config.runOnce) await restoreContext(ctx);
+  if (!config.runOnce) {
+    await restoreContext(ctx);
+    if (config.persistQueue) {
+      try {
+        ctx.undelivered = await loadQueue(config.statusLogFile + '.queue', config);
+      } catch {
+        console.error('Slack queue is unreadable');
+      }
+    }
+  }
   let server = null;
   if (!config.runOnce && config.webEnabled) {
     server = await listenStatusServer(config, ctx);

@@ -47,7 +47,7 @@ A single failed sample alerts by default. Set `ALERT_AFTER_SAMPLES=2` to ignore 
 
 After a restart, the monitor picks up from its history file when the last snapshot is at most one hour old. It still reports a recovery or an NGINX restart that happened in between. A condition that is still true posts once more.
 
-If Slack rejects or times out an incident post, the alert is kept in memory and retried on the next cycle, with its original time and a `delivered late at` line. If the condition is still true on that cycle, the new alert replaces the queued one and carries the new time. Restarts are never merged, and up to 10 per target wait for delivery. After one failed post, the rest of that cycle's posts wait too, so an unreachable Slack does not slow the sampling. A failed recovery post is not queued: the next good cycle sends a fresh recovery, and if the condition returns first, the new incident alerts without waiting for the throttle. The queue does not survive a process restart.
+If Slack rejects or times out an incident post, the alert is kept in memory and retried on the next cycle, with its original time and a `delivered late at` line. If the condition is still true on that cycle, the new alert replaces the queued one and carries the new time. Restarts are never merged, and up to 10 per target wait for delivery. After one failed post, the rest of that cycle's posts wait too, so an unreachable Slack does not slow the sampling. A failed recovery post is not queued: the next good cycle sends a fresh recovery, and if the condition returns first, the new incident alerts without waiting for the throttle. By default the queue does not survive a process restart.
 
 A completed cycle exits successfully even when NGINX is down. The down state is a Slack alert. The process stays up so systemd does not restart-loop on the condition it is reporting. `RUN_ONCE=true` is the one-shot form for a smoke test. On `SIGINT` or `SIGTERM`, the process stops the cron schedule, waits up to 30 seconds for any in-flight cycle to finish, closes the status server, and exits cleanly.
 
@@ -242,6 +242,30 @@ sudo systemctl daemon-reload && sudo systemctl enable --now nginx-monitor
 The example unit uses `Restart=on-failure`, an unprivileged user, and a read-only file system except for `/var/lib/nginx-monitor`, where the history file is written. `nginx -t` usually needs root to open the NGINX logs and keys, so leave `NGINX_TEST_ENABLED` off with this unit. A down NGINX must not be a failing process exit.
 
 On a host that already uses PM2, an optional ecosystem file may supervise the same Node process under the name `nginx-monitor`.
+
+## Operational options
+
+| Setting | Default | Behavior |
+|---|---|---|
+| `PERSIST_SLACK_QUEUE` | false | Atomically save pending incidents and summaries to `STATUS_LOG_FILE` plus `.queue` at cycle end. Restore current targets on startup. |
+| `HEARTBEAT_URL` | empty | GET a secret HTTPS URL after writing history, even when NGINX is down. Five-second timeout, no userinfo or redirects. Failures log a warning without the URL. |
+| `PROBE_URLS` | empty | Append comma-separated URLs after `PROBE_URL`. Run up to eight probes in parallel. |
+| `PROBE_HOSTS` | empty | One comma-separated host per probe including the first. Use `-` for the URL host. Without this list all probes use `PROBE_HOST`. |
+| `MAINTENANCE_WINDOW` | empty | Pause Slack daily in `CRON_TIMEZONE`, e.g. `23:30-00:15`. Include the start and exclude the end. |
+| `REQUEST_ANOMALY_FACTOR` | 0 | Zero disables detection. Set a factor above one. With 3, `rate_anomaly` fires at or above triple the reference or at or below one third. |
+| `REQUEST_ANOMALY_MIN_RPS` | 1 | Suppress relative alerts when the reference is zero or below this rate. |
+
+Keep the queue private. It omits configuration test stderr. A crash before a save can lose or duplicate messages. Configure missed-ping alerts externally with grace for the schedule and cycle duration. `RUN_ONCE` skips the queue file and heartbeat.
+
+Track incidents, latency, certificates, recoveries and summaries per probe. Apply URL checks and own-request accounting to each. Targets must be unique after removing queries and fragments. History keeps the first result in `probe` and all results in `probes`. To check two virtual hosts, set both URL variables to `https://127.0.0.1/health` and use `PROBE_HOSTS=api.example.org,shop.example.org`.
+
+During maintenance, mark history with `maintenance` and update counters and PID. Keep existing conditions open and discard one-off events from the window. Resume retries and due summaries after the window.
+
+Use the median request rate of the last 15 normal intervals per URL. Exclude intervals spanning failures and anomalous rates. Sustained excursions do not change the reference. Warm up again after monitor restarts or counter resets. Apply existing incident and recovery sample counts.
+
+### Docker Compose
+
+On Linux, prepare `.env` and run `docker compose up -d --build`. Host networking reaches loopback NGINX. Keep `HOST=127.0.0.1`. The unprivileged process stores history and the queue on the `/state` volume. Leave host configuration and PID checks disabled. Inspect logs with `docker compose logs -f monitor`.
 
 ## Security
 

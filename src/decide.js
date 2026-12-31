@@ -3,6 +3,7 @@ import { displayUrl } from './net.js';
 
 export function initialUrlState() {
   return {
+    rates: [],
     lastGood: null,
     seenBusySample: false,
     quietSamples: 0,
@@ -32,6 +33,7 @@ function recoveryOf(event) {
 
 function cloneState(state) {
   return {
+    rates: [...state.rates],
     lastGood: state.lastGood ? { ...state.lastGood } : null,
     seenBusySample: state.seenBusySample,
     quietSamples: state.quietSamples,
@@ -107,6 +109,21 @@ function evaluateRates(next, events, requestsDelta, elapsed, config, url) {
   const rate = requestsDelta / elapsed;
   const { requestRateMax: max, requestRateMin: min } = config;
   const text = `${rate.toFixed(1)} requests/s`;
+  if (config.anomalyFactor > 1 && !next.missedCycles) {
+    // Freeze the reference during excursions so sustained outages cannot train it.
+    if (next.rates.length === 15) {
+      const median = [...next.rates].sort((a, b) => a - b)[7];
+      const firing = median > 0 && median >= config.anomalyMin
+        && (rate >= median * config.anomalyFactor || rate <= median / config.anomalyFactor);
+      evaluateLimit(next, events, 'rate_anomaly', url, config, {
+        firing,
+        incident: text + ', baseline ' + median.toFixed(2) + ' requests/s',
+        recovery: text + ' returned to the expected range',
+      });
+      if (!firing) next.rates.shift();
+    }
+    if (next.rates.length < 15) next.rates.push(rate);
+  }
   evaluateLimit(next, events, 'rate_high', url, config, {
     firing: max > 0 && rate >= max,
     incident: `${text} reached ${max}`,
@@ -182,6 +199,9 @@ export function decideUrl(state, observation, config, at) {
     events.push(urlEvent('restart', url, 'counters moved backward'));
     release(next, events, 'dropped', url);
     release(next, events, 'stall', url);
+    release(next, events, 'rate_anomaly', url);
+    next.rates = [];
+    next.failStreak.rate_anomaly = 0;
     next.quietSamples = 0;
     next.missedCycles = 0;
     evaluateGauges(next, events, counts, config, url);
@@ -235,8 +255,8 @@ function decideCondition(state, firing, { alertAfterSamples, recoverAfterSamples
 }
 
 export function decideProbe(state, result, config) {
-  const target = displayUrl(config.probeUrl);
-  const host = config.probeHost ? ` as ${config.probeHost}` : '';
+  const target = config.probeTarget ?? displayUrl(config.probeUrl);
+  const host = config.probeHost && !target.endsWith(' as ' + config.probeHost) ? ` as ${config.probeHost}` : '';
   return decideCondition(state, !result.ok, config, {
     scope: 'probe',
     kind: 'probe',
@@ -253,7 +273,7 @@ export function decideSlow(state, result, config) {
   return decideCondition(state, result.durationMs >= limit, config, {
     scope: 'slow',
     kind: 'slow',
-    target: displayUrl(config.probeUrl),
+    target: config.probeTarget ?? displayUrl(config.probeUrl),
     reason: `probe took ${result.durationMs} ms, limit ${limit} ms`,
   });
 }
@@ -268,7 +288,7 @@ export function decideCert(state, result, config, at) {
   return decideCondition(state, left < limit, samples, {
     scope: 'cert',
     kind: 'cert',
-    target: displayUrl(config.probeUrl),
+    target: config.probeTarget ?? displayUrl(config.probeUrl),
     reason: `certificate expires in ${Math.floor(left)} day(s), on ${new Date(result.certExpiresAt).toISOString().slice(0, 10)}`,
     // The condition stays true until the renewal, often for days.
     repeatMs: DAY_MS,

@@ -47,6 +47,30 @@ function kinds(events) {
   return events.filter((event) => !event.release).map((event) => event.kind);
 }
 
+test('relative rates warm up, hold the median through anomalies and reset on restart', () => {
+  const cfg = config({ anomalyFactor: 3, anomalyMin: 1, alertAfterSamples: 2 });
+  let state = initialUrlState();
+  let requests = 0;
+  let at = 0;
+  function step(rate) {
+    requests += rate;
+    at += 1000;
+    const result = decideUrl(state, { type: 'ok', url: URL, sample: sample({ requests }) }, cfg, at);
+    state = result.state;
+    return result.events.filter((event) => !event.release);
+  }
+  for (let i = 0; i < 16; i++) assert.deepEqual(step(30), []);
+  assert.deepEqual(step(90), []);
+  assert.equal(step(90)[0].kind, 'rate_anomaly');
+  for (let i = 0; i < 16; i++) assert.equal(step(90)[0].kind, 'rate_anomaly');
+  assert.equal(step(30)[0].recovery, true);
+  assert.deepEqual(step(10), []);
+  assert.equal(step(10)[0].kind, 'rate_anomaly');
+  assert.equal(step(-requests)[0].kind, 'restart');
+  assert.equal(state.rates.length, 0);
+  assert.deepEqual(step(1000), []);
+});
+
 test('a quiet interval does not alert and a dropped interval does', () => {
   let state = initialUrlState();
   let at = 0;

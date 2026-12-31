@@ -98,7 +98,7 @@ If any cumulative counter moves backward, or the new accepts value is less than 
 
 Alert `active` when the threshold is greater than 0 and `active >= threshold`. Alert `waiting`, `reading`, and `writing` the same way. A threshold of 0 disables that alert. The first good sample can raise these gauge alerts.
 
-`REQUEST_STALL_ENABLED` defaults to false. NGINX counts every request it serves, including the monitor's own `stub_status` fetches and probe, so a request delta of 0 never happens on a polled host. For each status URL, the monitor's own requests per cycle are the status fetches whose origin (scheme, host, and port) matches that URL, plus 1 for the probe. The probe counts for the status URLs on its own origin. When no status URL has that origin, it counts for every status URL on the same host, because another port or scheme is usually the same NGINX and the same counter. All loopback names are one host. A good sample is quiet when its request delta is at most that number times the cycles since the previous good sample. When the feature is true, alert only after `REQUEST_STALL_WINDOWS` consecutive quiet good samples, and only after this process has already seen a busy sample whose request delta is above that number. A `down` or `bad_status_page` sample breaks the consecutive run. A quiet site must not alert at startup. Two status URLs on one origin still share a counter. A status fetch to a different origin does not increase this URL's quiet budget. While the feature is on, status URLs on one origin are fetched one after another, because parallel fetches arrive in any order and the number of own requests between two samples would vary.
+`REQUEST_STALL_ENABLED` defaults to false. NGINX counts every request it serves, including the monitor's own `stub_status` fetches and probe, so a request delta of 0 never happens on a polled host. For each status URL, the monitor's own requests per cycle are the status fetches whose origin (scheme, host, and port) matches that URL, plus 1 for each matching probe. The probe counts for the status URLs on its own origin. When no status URL has that origin, it counts for every status URL on the same host, because another port or scheme is usually the same NGINX and the same counter. All loopback names are one host. A good sample is quiet when its request delta is at most that number times the cycles since the previous good sample. When the feature is true, alert only after `REQUEST_STALL_WINDOWS` consecutive quiet good samples, and only after this process has already seen a busy sample whose request delta is above that number. A `down` or `bad_status_page` sample breaks the consecutive run. A quiet site must not alert at startup. Two status URLs on one origin still share a counter. A status fetch to a different origin does not increase this URL's quiet budget. While the feature is on, status URLs on one origin are fetched one after another, because parallel fetches arrive in any order and the number of own requests between two samples would vary.
 
 At startup, restore from snapshots at most one hour old: the newest good counts of each configured URL as its baseline, the number of failed cycles after it, the newest master pid, and the open conditions of the newest snapshot. Skip a condition whose URL or check is no longer configured. Do not restore the throttle, so a condition that is still true posts once more after a monitor restart. A missing, old, or unreadable history file starts without state and does not stop the process.
 
@@ -110,7 +110,7 @@ Track each status URL independently. `STATUS_URL` is required. `STATUS_URLS` add
 
 ## Probe, config test, and pid
 
-`PROBE_URL` empty means the probe is off. When set, `GET` it on a new connection without following redirects, with the probe timeout and no stored response body. A redirect or a transport error is a probe failure. Compare the status with `PROBE_ACCEPTED_STATUSES`: a single code, a comma-separated list, or an inclusive range such as `200-399`. The Slack text includes the status code or the network error code, and the URL without userinfo, query, or fragment, because a query can carry a key. The same label is used in logs and the history file. It does not include the body.
+Leaving both `PROBE_URL` and `PROBE_URLS` empty means the probe is off. When set, `GET` it on a new connection without following redirects, with the probe timeout and no stored response body. A redirect or a transport error is a probe failure. Compare the status with `PROBE_ACCEPTED_STATUSES`: a single code, a comma-separated list, or an inclusive range such as `200-399`. The Slack text includes the status code or the network error code, and the URL without userinfo, query, or fragment, because a query can carry a key. The same label is used in logs and the history file. It does not include the body.
 
 `PROBE_HOST` sets the `Host` header and the TLS server name, so a loopback probe can reach one virtual host. It must be a host name with an optional port, and it never changes the address that the URL guard checked. Certificate verification stays on.
 
@@ -148,7 +148,7 @@ Throttle key is `${target}::${kind}`. While a condition remains true, skip a sen
 
 A recovery message ends with how long the condition was open, measured from the alerting sample to the recovering one.
 
-Kinds are `down`, `bad_status_page`, `dropped`, `active`, `waiting`, `reading`, `writing`, `stall`, `rate_high`, `rate_low`, `probe`, `slow`, `cert`, `config_test`, `restart`, `lag`, `summary`, and `test`. Use a stable target label derived from the URL, not from response data. `lag`, `summary`, and `test` use the fixed target `nginx-monitor`.
+Kinds are `down`, `bad_status_page`, `dropped`, `active`, `waiting`, `reading`, `writing`, `stall`, `rate_high`, `rate_low`, `rate_anomaly`, `probe`, `slow`, `cert`, `config_test`, `restart`, `lag`, `summary`, and `test`. Use a stable target label derived from the URL, not from response data. `lag`, `summary`, and `test` use the fixed target `nginx-monitor`.
 
 `SUMMARY_SCHEDULE` is empty by default, which disables the summary. When set, it is a five-field cron expression in `CRON_TIMEZONE`. The schedule only marks a summary as due, and the next cycle sends it through the same queue as an alert, never throttled. It is built from the history file and covers the last 24 hours: samples, peak active connections, requests, drops, restarts, probe results, skipped cycles, and open conditions. A missing summary tells the operator that the monitor or its webhook is broken. `RUN_ONCE` ignores the schedule.
 
@@ -158,7 +158,7 @@ The summary covers only cycles retained by `MAX_HISTORY` in the last 24 hours. I
 
 Slack failure is logged with its HTTP status or network error code, never the webhook, and does not crash the cycle. The history snapshot still records the sample.
 
-A failed incident post is queued in memory and retried on the next cycle, oldest first, because an event such as `restart` or `dropped` is not built again. A newer incident for the same target and kind replaces the queued copy, except `restart`: every queued restart is kept and sent, with at most 10 per target, dropping the oldest. The whole queue is sent before the cycle's new events, oldest first, so a queued incident always precedes the recovery that closes it. While the incident is still undelivered its recovery waits. A late delivery skips the throttle and does not set the throttle key, because its condition may already be closed. A recovery or a release deletes the throttle key even when the recovery post fails, so the next incident is not throttled behind an undelivered recovery. A failed recovery post is not queued; the condition stays open so the next good cycle sends the recovery again. After the first failed post in a cycle, the remaining posts of that cycle are not attempted; they are queued or reopened the same way, so a dead webhook costs one `SLACK_TIMEOUT_MS` per cycle and does not push the cycle past the schedule. A retried message keeps the time the event happened and adds a `delivered late at <UTC time>` line. The queue is not persisted and is lost when the process exits.
+A failed incident post is queued in memory and retried on the next cycle, oldest first, because an event such as `restart` or `dropped` is not built again. A newer incident for the same target and kind replaces the queued copy, except `restart`: every queued restart is kept and sent, with at most 10 per target, dropping the oldest. The whole queue is sent before the cycle's new events, oldest first, so a queued incident always precedes the recovery that closes it. While the incident is still undelivered its recovery waits. A late delivery skips the throttle and does not set the throttle key, because its condition may already be closed. A recovery or a release deletes the throttle key even when the recovery post fails, so the next incident is not throttled behind an undelivered recovery. A failed recovery post is not queued; the condition stays open so the next good cycle sends the recovery again. After the first failed post in a cycle, the remaining posts of that cycle are not attempted; they are queued or reopened the same way, so a dead webhook costs one `SLACK_TIMEOUT_MS` per cycle and does not push the cycle past the schedule. A retried message keeps the time the event happened and adds a `delivered late at <UTC time>` line. By default the queue is not persisted and is lost when the process exits.
 
 ## Status server
 
@@ -232,7 +232,35 @@ Examples under `examples/` are configuration the operator copies. They are not i
 
 The systemd example uses `Restart=on-failure`, an unprivileged `User=`, `NoNewPrivileges=true`, and `ProtectSystem=strict`. `StateDirectory=` with a matching `WorkingDirectory=` gives the history file a writable place. The PM2 example is optional and names the process `nginx-monitor`.
 
+## Operational options
+
+| Setting | Default | Behavior |
+|---|---|---|
+| `PERSIST_SLACK_QUEUE` | false | Atomically save pending incidents and summaries to `STATUS_LOG_FILE` plus `.queue` at cycle end. Restore current targets on startup. |
+| `HEARTBEAT_URL` | empty | GET a secret HTTPS URL after writing history, even when NGINX is down. Five-second timeout, no userinfo or redirects. Failures log a warning without the URL. |
+| `PROBE_URLS` | empty | Append comma-separated URLs after `PROBE_URL`. Run up to eight probes in parallel. |
+| `PROBE_HOSTS` | empty | One comma-separated host per probe including the first. Use `-` for the URL host. Without this list all probes use `PROBE_HOST`. |
+| `MAINTENANCE_WINDOW` | empty | Pause Slack daily in `CRON_TIMEZONE`, e.g. `23:30-00:15`. Include the start and exclude the end. |
+| `REQUEST_ANOMALY_FACTOR` | 0 | Zero disables detection. Set a factor above one. With 3, `rate_anomaly` fires at or above triple the reference or at or below one third. |
+| `REQUEST_ANOMALY_MIN_RPS` | 1 | Suppress relative alerts when the reference is zero or below this rate. |
+
+Keep the queue private. It omits configuration test stderr. A crash before a save can lose or duplicate messages. Configure missed-ping alerts externally with grace for the schedule and cycle duration. `RUN_ONCE` skips the queue file and heartbeat.
+
+Track incidents, latency, certificates, recoveries and summaries per probe. Apply URL checks and own-request accounting to each. Targets must be unique after removing queries and fragments. History keeps the first result in `probe` and all results in `probes`. To check two virtual hosts, set both URL variables to `https://127.0.0.1/health` and use `PROBE_HOSTS=api.example.org,shop.example.org`.
+
+During maintenance, mark history with `maintenance` and update counters and PID. Keep existing conditions open and discard one-off events from the window. Resume retries and due summaries after the window.
+
+Use the median request rate of the last 15 normal intervals per URL. Exclude intervals spanning failures and anomalous rates. Sustained excursions do not change the reference. Warm up again after monitor restarts or counter resets. Apply existing incident and recovery sample counts.
+
+### Docker Compose
+
+On Linux, prepare `.env` and run `docker compose up -d --build`. Host networking reaches loopback NGINX. Keep `HOST=127.0.0.1`. The unprivileged process stores history and the queue on the `/state` volume. Leave host configuration and PID checks disabled. Inspect logs with `docker compose logs -f monitor`.
+
 ## Commits and pull requests
+
+End every commit and squash merge message with a blank line followed by this trailer.
+
+    Co-authored-by: Codex <codex@openai.com>
 
 Write commit subjects in English, in the imperative, with a short body that says why. Keep a commit focused.
 

@@ -1,3 +1,4 @@
+import { readHistoryFile, writePrivateJson } from './history.js';
 import { describeFetchError } from './net.js';
 
 // Slack reads <, > and & as control syntax, so `nginx -t` stderr that echoes
@@ -105,4 +106,28 @@ export async function sendSlack(webhookUrl, text, { timeoutMs, fetchImpl = globa
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function saveQueue(file, pending) {
+  // Config-test stderr can contain private configuration text.
+  const entries = Object.values(pending).map(({ target, kind, at, reason }) => ({
+    target, kind, at, reason: target === 'nginx' ? 'nginx -t failed' : reason,
+  }));
+  await writePrivateJson(file, entries);
+}
+
+export async function loadQueue(file, config) {
+  const targets = new Set([...config.statusUrls, ...config.probes.map(({ target }) => target),
+    'nginx', 'nginx-pid', 'nginx-monitor']);
+  const kinds = new Set(['down', 'bad_status_page', 'dropped', 'active', 'waiting', 'reading',
+    'writing', 'stall', 'rate_high', 'rate_low', 'rate_anomaly', 'probe', 'slow', 'cert',
+    'config_test', 'restart', 'lag', 'summary']);
+  let pending = {};
+  for (const entry of await readHistoryFile(file)) {
+    if (!targets.has(entry?.target) || !kinds.has(entry.kind) || typeof entry.reason !== 'string'
+      || !Number.isSafeInteger(entry.at) || !Number.isFinite(new Date(entry.at).getTime())) continue;
+    const { target, kind, at, reason } = entry;
+    pending = queueUndelivered(pending, { target, kind, at, reason });
+  }
+  return pending;
 }
