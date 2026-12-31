@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { access, readFile, stat } from 'node:fs/promises';
-import { constants } from 'node:fs';
+import { constants, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { changeMute, delayedSettings, diagnostics, readMute, resourceEvents } from './src/operations.js';
 import { fileURLToPath } from 'node:url';
@@ -707,7 +707,12 @@ export async function command(name, env, args) {
 
 function invokedDirectly() {
   const entry = fileURLToPath(import.meta.url);
-  return Boolean(process.argv[1]) && path.resolve(process.argv[1]) === path.resolve(entry);
+  // Node resolves the installer's current symlink in import.meta.url but keeps argv unchanged.
+  try {
+    return Boolean(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(entry);
+  } catch {
+    return false;
+  }
 }
 
 if (invokedDirectly()) {

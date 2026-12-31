@@ -1,0 +1,13 @@
+name: Feature request
+description: Describe a monitoring problem
+body:
+  - type: textarea
+    id: situation
+    attributes:
+      label: What happened and what decision was hard to make?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior, privacy considerations and alternatives

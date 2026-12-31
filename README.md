@@ -1,5 +1,25 @@
 # nginx-monitor
 
+[![CI](https://github.com/jwjp/nginx-monitor/actions/workflows/test.yml/badge.svg)](https://github.com/jwjp/nginx-monitor/actions/workflows/test.yml) [![Release](https://img.shields.io/github/v/release/jwjp/nginx-monitor)](https://github.com/jwjp/nginx-monitor/releases) [![License](https://img.shields.io/badge/license-Unlicense-blue)](LICENSE) [![Docker](https://img.shields.io/badge/GHCR-amd64%20%7C%20arm64-blue)](https://github.com/jwjp/nginx-monitor/pkgs/container/nginx-monitor)
+
+```mermaid
+flowchart LR
+  N[NGINX stub_status] --> M[nginx-monitor]
+  P[HTTP probes] --> M
+  M --> S[Slack]
+  M --> H[Private history]
+  M --> B[Heartbeat]
+```
+
+Example Slack alert
+
+```text
+CRITICAL [nginx] web-01 API https://127.0.0.1/health as api.example.org probe
+2026-12-31T09:00:00.000Z
+502 API https://127.0.0.1/health as api.example.org
+Suggested checks: Possible upstream failure. Check the application and listening port.
+```
+
 Small Slack watchdog for open-source NGINX. It polls a local [`stub_status`](https://nginx.org/en/docs/http/ngx_http_stub_status_module.html) page, can probe up to eight URLs through NGINX, and sends a Slack message when the server drops connections, stops answering, or crosses a limit you set.
 
 The operating idea matches [pm2-monitor](https://github.com/jwjp/pm2-monitor): one Node.js process, environment variables, a cron schedule, throttled Slack alerts, and a loopback JSON status endpoint.
@@ -242,6 +262,28 @@ sudo systemctl daemon-reload && sudo systemctl enable --now nginx-monitor
 The example unit uses `Restart=on-failure`, an unprivileged user, and a read-only file system except for `/var/lib/nginx-monitor`, where the history file is written. `nginx -t` usually needs root to open the NGINX logs and keys, so leave `NGINX_TEST_ENABLED` off with this unit. A down NGINX must not be a failing process exit.
 
 On a host that already uses PM2, an optional ecosystem file may supervise the same Node process under the name `nginx-monitor`.
+
+## v0.10.0 operator guide
+
+- Run `npm run setup` with an existing absolute webhook secret path or review `.env.example`. Setup never replaces .env. `npm run migrate` stages defaults in .env.migrated for review. Check local and remote versions with `node nginx-monitor.js --version` and `npm run version:check`.
+- Set `PROBE_CONFIG_FILE` to a private copy of [examples/probes.json](examples/probes.json) instead of PROBE_URL, PROBE_URLS and PROBE_HOSTS. Up to eight probes inherit shared settings. Override name, host, expectedStatus, expectedBody, expectedType, expectedHeader, slowMs, timeoutMs, certWarnDays and slo. The same loopback guard and manual redirects apply. Use stable names because changing a target starts a new series.
+- `npm run mute -- --duration 30m --reason maintenance` pauses Slack for 1 minute to 30 days (m, h or d). Use `npm run mute:status` or `npm run unmute`. Run against the same history path and user as the service. The .mute file contains the private reason. Polling continues and a summary follows the next observed unmute. In Docker use `node nginx-monitor.js --mute --duration 30m`. Scheduled maintenance still applies.
+- `ALERT_AFTER_SECONDS=0` adds no delay. A positive value also requires elapsed failure time for status fetches and probes. Clock regression resets timing and counter baselines. SIGHUP rejects settings with warnings. `ALERT_HINTS=false` enables no suggestions. Optional `RUNBOOK_URL`, `RUNBOOK_PROBE_URL` and `RUNBOOK_CERT_URL` accept query-free HTTPS links.
+- `MONITOR_RSS_MB`, `MONITOR_CPU_PERCENT` and `MONITOR_LOOP_DELAY_MS` default to 0 (off). CPU uses one core as 100%. Loop delay measures peak excess above a 20 ms timer. Hourly baselines separate UTC weekdays from weekends.
+- Set `SLO_PERCENT` or a per-probe slo to enable time budgets. Zero disables the objective. A sample covers time until the next poll only when the interval is at most `MAX_SAMPLE_GAP_SECONDS` (180 by default). Longer gaps and unobserved time stay unknown. Maintenance is excluded from time availability. Reports label coverage below 95% partial. Remaining budget uses observed seconds times the permitted failure fraction minus measured downtime. Negative values mean overspend. Legacy sample metrics remain in the all row.
+- State records use schema version 1. Legacy unversioned arrays remain readable. Stop before rolling back and retain matching backups of configuration, history, queue, mute and daily files. Run `npm run test:soak` for accelerated failures and `node integration/crash.mjs` on Linux for isolated child termination.
+
+### Linux service and signed images
+
+From a trusted checkout with system Node 22+, npm and .env, run `sudo sh scripts/service.sh install`. Use update from the new checkout, rollback for the preceding installation and uninstall to remove the managed unit. These actions have matching npm scripts ending in :service. The installer uses /etc/nginx-monitor/monitor.env, /opt/nginx-monitor/releases and /var/lib/nginx-monitor. Use absolute paths readable by the nginx-monitor user. Uninstall retains configuration, releases and data.
+
+The v0.10.0 release replaces the older single-platform instructions below. Use `ghcr.io/jwjp/nginx-monitor:v0.10.0` on Linux amd64 or arm64. Verify the release digest before deployment. The release contains checksums and CycloneDX SBOMs for each platform. See [troubleshooting](TROUBLESHOOTING.md), [changes](CHANGELOG.md) and [security reporting](SECURITY.md).
+
+```sh
+IMAGE=ghcr.io/jwjp/nginx-monitor:v0.10.0
+gh attestation verify "oci://$IMAGE" --repo jwjp/nginx-monitor
+cosign verify --certificate-identity https://github.com/jwjp/nginx-monitor/.github/workflows/release.yml@refs/heads/main --certificate-oidc-issuer https://token.actions.githubusercontent.com "$IMAGE"
+```
 
 ## Operating v0.6.0
 
