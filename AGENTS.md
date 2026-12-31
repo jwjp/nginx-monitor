@@ -152,6 +152,8 @@ Kinds are `down`, `bad_status_page`, `dropped`, `active`, `waiting`, `reading`, 
 
 `SUMMARY_SCHEDULE` is empty by default, which disables the summary. When set, it is a five-field cron expression in `CRON_TIMEZONE`. The schedule only marks a summary as due, and the next cycle sends it through the same queue as an alert, never throttled. It is built from the history file and covers the last 24 hours: samples, peak active connections, requests, drops, restarts, probe results, skipped cycles, and open conditions. A missing summary tells the operator that the monitor or its webhook is broken. `RUN_ONCE` ignores the schedule.
 
+The summary covers only cycles retained by `MAX_HISTORY` in the last 24 hours. It separates `down` and `bad_status_page` counts per URL, counts failed `nginx -t` and PID file checks, and reports the peak Slack queue size. Probe p95 and maximum latency use only measured times to response headers. Missing responses count as failures. The summary skips malformed entries.
+
 `--test-slack` validates the configuration, posts one message of kind `test`, and exits 0, or 1 when the configuration is invalid or the post fails. It reads neither NGINX nor the history file. A healthy host posts nothing, so this is how an operator checks the webhook.
 
 Slack failure is logged with its HTTP status or network error code, never the webhook, and does not crash the cycle. The history snapshot still records the sample.

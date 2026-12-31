@@ -531,6 +531,18 @@ test('health fails for a stuck cycle and for a cycle that threw', async () => {
   });
 });
 
+test('malformed summary entries do not block a current incident', async () => {
+  await withStatus(async ({ ctx, historyFile, setStatus, slack }) => {
+    await writeFile(historyFile, JSON.stringify([{ timestamp: new Date(ctx.now()).toISOString(), statuses: [null] }]));
+    ctx.summaryDue = true;
+    setStatus(503);
+    await runCycle(ctx);
+    assert.equal(slack.length, 2);
+    assert.match(slack[0], /HTTP 503/);
+    assert.match(slack[1], /nginx-monitor summary/);
+  });
+});
+
 test('a due summary is sent once by the next cycle and retried when Slack fails', async () => {
   await withStatus(async ({ ctx, slack, setFailSlack, advance }) => {
     await runCycle(ctx);
