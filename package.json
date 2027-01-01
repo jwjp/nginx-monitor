@@ -33,6 +33,6 @@
   },
   "dependencies": {
     "dotenv": "^18.0.10",
-    "node-cron": "^4.2.1"
+    "node-cron": "^4.7.0"
   }
 }
